@@ -1,0 +1,20 @@
+# Single pod, default projected service-account-token volume (automatic --
+# no volumes block needed). The one container means one cgroup, which
+# matters for v1: bpf_get_current_cgroup_id() returns the *innermost*
+# cgroup, i.e. per-container under the standard pod->container hierarchy, so
+# "approved-reader" and "rogue-reader" only share one policy_map entry
+# because both run inside this single container, not as separate containers
+# in the pod spec. See the README/plan note on this -- getting it backwards
+# would silently make the demo meaningless.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: kubeattest-demo
+  labels:
+    app: kubeattest-demo
+spec:
+  containers:
+    - name: demo
+      image: kubeattest-demo:dev
+      imagePullPolicy: Never
+  restartPolicy: Never

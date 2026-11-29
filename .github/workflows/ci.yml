@@ -1,0 +1,31 @@
+name: CI
+
+# Host-safe only: pure Go logic (pkg/enforcer policy encode/decode, pkg/identity cgroup
+# parsing), no BPF compilation and no LSM attachment. GitHub-hosted runners' kernels are
+# unlikely to have `bpf` in the active LSM list, and that's not something a workflow
+# step can safely change -- the integration suite (`make test-integration`) is
+# local/self-hosted-only, not a CI gate. See docs/THREAT_MODEL.md and the README for why.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go build
+        run: go build ./...
+
+      - name: go test (host-safe)
+        run: go test ./...
