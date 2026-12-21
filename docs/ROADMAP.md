@@ -45,9 +45,10 @@ pointers, not specced -- each is its own design exercise when it's actually star
   blocks exec itself). Both are real, separate policy modes worth adding, not omissions
   to quietly leave as the only behavior.
 
-- **SPIFFE SVID issuance via a userspace Go agent.** kubeattest's LSM layer would gate
-  access to the issuance-request path (e.g. a Workload-API-style socket) rather than
-  perform any cryptography itself. This is the project's actual differentiator:
-  SPIRE-style workload identity issuance with the *request* enforced via LSM-BPF,
-  without needing a custom kernel module the way Riptides did when they tried the same
-  combination and ran into eBPF's hard limits around cryptography.
+- **SPIFFE SVID issuance via a userspace Go agent.** In progress: the CA and a
+  node-local issuer are done, and the remaining milestones (gating the issuer socket
+  in the kernel, renewal, delegation, a k3s demo) are listed in
+  [`AGENT_IDENTITY.md`](AGENT_IDENTITY.md#plan). kubeattest's LSM layer gates the
+  request path and does no cryptography itself, which avoids the custom kernel module
+  Riptides needed when they tried the same combination and ran into eBPF's hard
+  limits around cryptography.

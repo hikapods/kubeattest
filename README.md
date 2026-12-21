@@ -159,6 +159,19 @@ token volume gone: removed policy for cgroup 225704
 The `<-` annotations are added and one path is shortened with `...`. The 373 µs is
 the watcher's own work after it receives the event.
 
+### Agent identity (in progress)
+
+kubeattest can also give a process a credential of its own: a 5-minute X.509
+certificate naming a SPIFFE ID, issued by a node-local service that identifies the
+caller from the kernel (by pidfd, then cgroup), not from the request. It uses an
+intermediate CA constrained to the trust domain. A PID-reuse attack that gets a
+certificate through a PID-based lookup is refused by the pidfd lookup (5/5 runs
+each). Issuance takes about 0.28 ms in the issuer and 0.73 ms end to end (p50).
+
+This is milestone 1 of 5. For now any program in a registered pod can get its
+identity; gating that in the kernel comes next. Design, results and gaps:
+[`docs/AGENT_IDENTITY.md`](docs/AGENT_IDENTITY.md).
+
 ## Limitations
 
 - **Root on the node is out of scope.** Root can move processes between cgroups or
@@ -202,14 +215,18 @@ The compiled BPF objects (`pkg/enforcer/*_bpfel.o`) are committed, so `go build`
 
 ```
 bpf/                 BPF C: enforcer.bpf.c (the two hooks), common.h (shared structs)
-cmd/kubeattest/      CLI: preflight, register, run
+cmd/kubeattest/      CLI: preflight, register, run, ca, issuer, svid
 pkg/enforcer/        load/attach programs, write policy, decode audit events
 pkg/identity/        cgroup IDs, dev/inode encoding, path resolution inside a container
 pkg/preflight/       checks that the host can attach BPF LSM programs
+pkg/ca/              root and constrained intermediate CA, SVID signing
+pkg/issuer/          node-local SVID issuer and client (Unix socket, pidfd peer lookup)
+pkg/registry/        cgroup -> SPIFFE ID registrations
+pkg/spiffeid/        SPIFFE ID parsing and validation
 pkg/rotation/        watches for kubelet token rotation (register --watch)
 test/integration/    root-only tests against the real kernel, incl. the attack suite
 test/benchmark/      open() latency benchmark
-test/fixtures/       small reader and benchmark binaries used by tests and the demo
+test/fixtures/       small reader, benchmark and SVID-client binaries used by tests and the demo
 demo/                pod manifests, image, and demo scripts
 docs/                threat model, roadmap, dev setup, benchmark output
 ```

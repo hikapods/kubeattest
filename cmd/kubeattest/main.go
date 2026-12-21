@@ -19,7 +19,9 @@ import (
 	"github.com/hikapods/kubeattest/pkg/enforcer"
 	"github.com/hikapods/kubeattest/pkg/identity"
 	"github.com/hikapods/kubeattest/pkg/preflight"
+	"github.com/hikapods/kubeattest/pkg/registry"
 	"github.com/hikapods/kubeattest/pkg/rotation"
+	"github.com/hikapods/kubeattest/pkg/spiffeid"
 )
 
 func main() {
@@ -36,6 +38,12 @@ func main() {
 		err = runRegister(os.Args[2:])
 	case "run":
 		err = runEnforcer()
+	case "ca":
+		err = runCA(os.Args[2:])
+	case "issuer":
+		err = runIssuer(os.Args[2:])
+	case "svid":
+		err = runSVID(os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -60,11 +68,15 @@ Usage:
       kubeattest's enforcer uses. Run this before anything else -- see
       docs/DEV_ENVIRONMENT.md if it fails.
 
-  kubeattest register --pid PID --binary PATH --token-path PATH [--watch]
+  kubeattest register --pid PID [--binary PATH --token-path PATH [--watch]]
+                      [--spiffe-id ID [--registry-dir DIR]]
       Register policy for the cgroup a running process (--pid) belongs to:
       the binary at --binary is the only one allowed to open --token-path
       within that cgroup. Requires root. See demo/run-demo.sh for the
       ordering this depends on.
+
+      With --spiffe-id, also records the identity the issuer gives
+      processes in that cgroup.
 
       With --watch, keeps running: re-registers the token each time kubelet
       rotates it, and removes the policy when the pod's token volume goes
@@ -73,6 +85,17 @@ Usage:
   kubeattest run
       Load and attach the enforcer, streaming audit events (JSON lines) to
       stdout until interrupted. Requires root.
+
+  kubeattest ca init --trust-domain DOMAIN [--dir DIR]
+      Create a root CA and an intermediate CA constrained to DOMAIN. Move
+      root.key off the node afterwards; the issuer never needs it.
+
+  kubeattest issuer [--ca-dir DIR] [--registry-dir DIR] [--socket PATH] [--ttl 5m]
+      Serve X.509-SVIDs on a Unix socket to processes in registered
+      cgroups, logging each decision as a JSON line. Requires root.
+
+  kubeattest svid fetch [--socket PATH] --out DIR
+      Ask the issuer for an SVID; writes svid.pem, svid.key, bundle.pem.
 `)
 }
 
@@ -90,17 +113,47 @@ func runRegister(args []string) error {
 	binaryPath := fs.String("binary", "", "path to the one binary allowed to open --token-path in that cgroup (required)")
 	tokenPath := fs.String("token-path", "", "path to the credential file being protected (required)")
 	watch := fs.Bool("watch", false, "keep running and re-register when kubelet rotates the token; remove the policy when the pod's token volume goes away")
+	spiffeIDFlag := fs.String("spiffe-id", "", "SPIFFE ID the issuer should give processes in that cgroup")
+	registryDir := fs.String("registry-dir", registry.DefaultDir, "identity registry directory (root-only; never mount it into a pod)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *pid == 0 || *binaryPath == "" || *tokenPath == "" {
+	tokenPolicy := *binaryPath != "" || *tokenPath != ""
+	switch {
+	case *pid == 0:
 		fs.Usage()
-		return fmt.Errorf("--pid, --binary, and --token-path are all required")
+		return fmt.Errorf("--pid is required")
+	case tokenPolicy && (*binaryPath == "" || *tokenPath == ""):
+		fs.Usage()
+		return fmt.Errorf("--binary and --token-path go together")
+	case !tokenPolicy && *spiffeIDFlag == "":
+		fs.Usage()
+		return fmt.Errorf("give --binary and --token-path, --spiffe-id, or both")
+	case *watch && !tokenPolicy:
+		return fmt.Errorf("--watch needs --token-path")
 	}
 
 	cgroupID, err := identity.CgroupIDForPID(*pid)
 	if err != nil {
 		return fmt.Errorf("resolve cgroup for pid %d: %w", *pid, err)
+	}
+
+	var reg *registry.Registry
+	if *spiffeIDFlag != "" {
+		id, err := spiffeid.Parse(*spiffeIDFlag)
+		if err != nil {
+			return err
+		}
+		if reg, err = registry.Open(*registryDir); err != nil {
+			return err
+		}
+		if err := reg.Put(cgroupID, id); err != nil {
+			return err
+		}
+		fmt.Printf("registered identity: cgroup %d -> %s\n", cgroupID, id)
+	}
+	if !tokenPolicy {
+		return nil
 	}
 
 	dev, ino, err := identity.StatDevIno(*binaryPath)
@@ -166,6 +219,12 @@ func runRegister(args []string) error {
 			return err
 		}
 		fmt.Printf("token volume gone: removed policy for cgroup %d\n", cgroupID)
+		if reg != nil {
+			if err := reg.Delete(cgroupID); err != nil {
+				return err
+			}
+			fmt.Printf("token volume gone: removed identity for cgroup %d\n", cgroupID)
+		}
 		return nil
 	}
 	// On SIGINT/SIGTERM the policy is left in place: stopping the watcher
