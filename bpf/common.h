@@ -41,11 +41,10 @@ struct policy_value {
 	__u8 sha256[32];
 };
 
-// proc_approved_map is keyed by pid_tgid. Written only by the exec hook
-// (check_exec), read only by the file-open hook (check_file_open) -- this is
-// how "which binary is this task running" gets communicated between the two
-// hooks without re-deriving it on every open().
-// 0 = not approved, 1 = approved. (A missing map entry is treated the same as 0.)
+// Approval ("this process runs the approved binary") is kept in task-local
+// storage (task_approved in enforcer.bpf.c), written by check_exec and read
+// by check_file_open on the thread-group leader. 0 or no storage = not
+// approved, 1 = approved.
 
 // hook identifiers recorded in audit events, so a consumer can tell which LSM
 // hook produced a given event without needing a separate field per hook.

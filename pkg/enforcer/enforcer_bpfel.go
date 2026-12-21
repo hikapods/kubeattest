@@ -29,11 +29,11 @@ type enforcerPolicyValue struct {
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	enforcerMapEvents          = "events"
-	enforcerMapPolicyMap       = "policy_map"
-	enforcerMapProcApprovedMap = "proc_approved_map"
-	enforcerProgCheckExec      = "check_exec"
-	enforcerProgCheckFileOpen  = "check_file_open"
+	enforcerMapEvents         = "events"
+	enforcerMapPolicyMap      = "policy_map"
+	enforcerMapTaskApproved   = "task_approved"
+	enforcerProgCheckExec     = "check_exec"
+	enforcerProgCheckFileOpen = "check_file_open"
 )
 
 // loadEnforcer returns the embedded CollectionSpec for enforcer.
@@ -86,9 +86,9 @@ type enforcerProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type enforcerMapSpecs struct {
-	Events          *ebpf.MapSpec `ebpf:"events"`
-	PolicyMap       *ebpf.MapSpec `ebpf:"policy_map"`
-	ProcApprovedMap *ebpf.MapSpec `ebpf:"proc_approved_map"`
+	Events       *ebpf.MapSpec `ebpf:"events"`
+	PolicyMap    *ebpf.MapSpec `ebpf:"policy_map"`
+	TaskApproved *ebpf.MapSpec `ebpf:"task_approved"`
 }
 
 // enforcerVariableSpecs contains global variables before they are loaded into the kernel.
@@ -117,16 +117,16 @@ func (o *enforcerObjects) Close() error {
 //
 // It can be passed to loadEnforcerObjects or ebpf.CollectionSpec.LoadAndAssign.
 type enforcerMaps struct {
-	Events          *ebpf.Map `ebpf:"events"`
-	PolicyMap       *ebpf.Map `ebpf:"policy_map"`
-	ProcApprovedMap *ebpf.Map `ebpf:"proc_approved_map"`
+	Events       *ebpf.Map `ebpf:"events"`
+	PolicyMap    *ebpf.Map `ebpf:"policy_map"`
+	TaskApproved *ebpf.Map `ebpf:"task_approved"`
 }
 
 func (m *enforcerMaps) Close() error {
 	return _EnforcerClose(
 		m.Events,
 		m.PolicyMap,
-		m.ProcApprovedMap,
+		m.TaskApproved,
 	)
 }
 
