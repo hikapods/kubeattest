@@ -15,11 +15,14 @@
 package integration
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/cilium/ebpf"
 
 	"github.com/hikapods/kubeattest/pkg/enforcer"
 	"github.com/hikapods/kubeattest/pkg/identity"
@@ -93,6 +96,41 @@ func registerFixturePolicy(t *testing.T, cgroupID uint64, approvedBinary, tokenP
 	if err := enforcer.RegisterPolicy(cgroupID, dev, ino, tokenPath, [32]byte{}); err != nil {
 		t.Fatalf("RegisterPolicy: %v", err)
 	}
+}
+
+// unregisterPolicy removes cgroupID's policy_map entry, so a test that
+// registers policy for its own cgroup doesn't leave it behind in the pinned
+// map for whatever runs in that cgroup next.
+func unregisterPolicy(t *testing.T, cgroupID uint64) {
+	t.Helper()
+	m, err := ebpf.LoadPinnedMap(filepath.Join(enforcer.PinDir, "policy_map"), nil)
+	if err != nil {
+		t.Errorf("open pinned policy_map: %v", err)
+		return
+	}
+	defer m.Close()
+	if err := m.Delete(cgroupID); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		t.Errorf("delete policy_map[%d]: %v", cgroupID, err)
+	}
+}
+
+// hasPolicy reports whether policy_map currently has an entry for cgroupID.
+func hasPolicy(t *testing.T, cgroupID uint64) bool {
+	t.Helper()
+	m, err := ebpf.LoadPinnedMap(filepath.Join(enforcer.PinDir, "policy_map"), nil)
+	if err != nil {
+		t.Fatalf("open pinned policy_map: %v", err)
+	}
+	defer m.Close()
+	var v enforcer.PolicyValue
+	err = m.Lookup(cgroupID, &v)
+	if errors.Is(err, ebpf.ErrKeyNotExist) {
+		return false
+	}
+	if err != nil {
+		t.Fatalf("lookup policy_map[%d]: %v", cgroupID, err)
+	}
+	return true
 }
 
 // pidTgid computes the pid_tgid value bpf_get_current_pid_tgid() returns

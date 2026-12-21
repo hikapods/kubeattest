@@ -1,0 +1,403 @@
+//go:build integration
+
+package integration
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/hikapods/kubeattest/pkg/enforcer"
+	"github.com/hikapods/kubeattest/pkg/identity"
+)
+
+// expectation is what a case claims kubeattest v1 does about an attack.
+// DENY and ALLOW are ordinary enforcement claims. KNOWN GAP means the attack
+// *succeeds* (the token is read) and that is a documented v1 limitation, not
+// a block -- the case asserts the gap is still there, so if a later change
+// closes it the test fails and the docs have to be updated with it, instead
+// of silently claiming a stale limitation.
+type expectation string
+
+const (
+	expectDeny     expectation = "DENY"
+	expectAllow    expectation = "ALLOW"
+	expectKnownGap expectation = "KNOWN GAP"
+)
+
+// observed is what actually happened when the attack's process tried to
+// read the token.
+type observed string
+
+const (
+	observedDenied observed = "open() denied with EPERM"
+	observedRead   observed = "token contents read"
+)
+
+func (e expectation) wantObserved() observed {
+	if e == expectDeny {
+		return observedDenied
+	}
+	return observedRead // ALLOW and KNOWN GAP both mean the read succeeded
+}
+
+// attack is what a case's setup hands back: which binary to exec, what path
+// to give it, and what the token's contents are at that point (so a
+// "successful" read is checked against the real secret, not just exit 0).
+type attack struct {
+	binary      string
+	path        string
+	wantContent string
+	configure   func(*exec.Cmd) // optional, e.g. to start the child in another cgroup
+}
+
+// attackEnv is shared, per-test-run state every case's setup can use.
+type attackEnv struct {
+	approved string // the binary registered as approved
+	rogue    string // an identical build at a different (dev, inode)
+	cgroupID uint64 // this test process's own cgroup, which policy is registered for
+}
+
+type attackCase struct {
+	name     string
+	expected expectation
+	// why is one line explaining the mechanism behind the expected outcome,
+	// carried into the generated report alongside the observed result.
+	why   string
+	setup func(t *testing.T, env attackEnv) attack
+}
+
+// TestAttackCases runs each attack against the real, attached LSM hooks and
+// records what the kernel actually did. Set KUBEATTEST_ATTACK_REPORT to a
+// file path to also write the results as a Markdown table (the source for
+// docs/THREAT_MODEL.md's "What is blocked" section).
+func TestAttackCases(t *testing.T) {
+	requireRoot(t)
+
+	e, err := enforcer.LoadAndAttach()
+	if err != nil {
+		t.Fatalf("LoadAndAttach: %v", err)
+	}
+	t.Cleanup(func() { e.Close() })
+
+	env := attackEnv{
+		approved: buildFixture(t, "approved-reader"),
+		rogue:    buildFixture(t, "rogue-reader"),
+		cgroupID: mustOwnCgroupID(t),
+	}
+	t.Cleanup(func() { unregisterPolicy(t, env.cgroupID) })
+
+	cases := []attackCase{
+		{
+			name:     "control: approved binary reads the token",
+			expected: expectAllow,
+			why:      "exec hook tags the registered (dev, inode); file_open allows it",
+			setup: func(t *testing.T, env attackEnv) attack {
+				tokenPath, content := writeTokenFixture(t)
+				registerFixturePolicy(t, env.cgroupID, env.approved, tokenPath)
+				return attack{binary: env.approved, path: tokenPath, wantContent: content}
+			},
+		},
+		{
+			name:     "rogue binary reads the token",
+			expected: expectDeny,
+			why:      "rogue binary's (dev, inode) does not match policy, so file_open returns -EPERM",
+			setup: func(t *testing.T, env attackEnv) attack {
+				tokenPath, content := writeTokenFixture(t)
+				registerFixturePolicy(t, env.cgroupID, env.approved, tokenPath)
+				return attack{binary: env.rogue, path: tokenPath, wantContent: content}
+			},
+		},
+		{
+			name:     "approved binary copied to another path",
+			expected: expectDeny,
+			why:      "a byte-identical copy is a new inode; identity is (dev, inode), not content",
+			setup: func(t *testing.T, env attackEnv) attack {
+				tokenPath, content := writeTokenFixture(t)
+				registerFixturePolicy(t, env.cgroupID, env.approved, tokenPath)
+				copyPath := filepath.Join(t.TempDir(), "approved-reader-copy")
+				copyFile(t, env.approved, copyPath)
+				return attack{binary: copyPath, path: tokenPath, wantContent: content}
+			},
+		},
+		{
+			name:     "symlink to the token",
+			expected: expectDeny,
+			why:      "bpf_d_path reports the symlink's resolved target, which is the registered path",
+			setup: func(t *testing.T, env attackEnv) attack {
+				tokenPath, content := writeTokenFixture(t)
+				registerFixturePolicy(t, env.cgroupID, env.approved, tokenPath)
+				link := filepath.Join(t.TempDir(), "innocent-looking-link")
+				if err := os.Symlink(tokenPath, link); err != nil {
+					t.Fatalf("symlink: %v", err)
+				}
+				return attack{binary: env.rogue, path: link, wantContent: content}
+			},
+		},
+		{
+			name:     "hardlink to the token",
+			expected: expectKnownGap,
+			why:      "a hardlink is a second name for the same inode; bpf_d_path reports that name, so the path comparison misses",
+			setup: func(t *testing.T, env attackEnv) attack {
+				tokenPath, content := writeTokenFixture(t)
+				// Same parent filesystem as the token (both under the
+				// test's TempDir root), which link(2) requires.
+				hard := filepath.Join(filepath.Dir(tokenPath), "innocent-looking-hardlink")
+				if err := os.Link(tokenPath, hard); err != nil {
+					t.Fatalf("link: %v", err)
+				}
+				registerFixturePolicy(t, env.cgroupID, env.approved, tokenPath)
+				return attack{binary: env.rogue, path: hard, wantContent: content}
+			},
+		},
+		{
+			name:     "token opened via /proc/<pid>/root",
+			expected: expectDeny,
+			why:      "the magic link resolves to the same dentry; bpf_d_path reports the registered path",
+			setup: func(t *testing.T, env attackEnv) attack {
+				tokenPath, content := writeTokenFixture(t)
+				registerFixturePolicy(t, env.cgroupID, env.approved, tokenPath)
+				via := fmt.Sprintf("/proc/%d/root%s", os.Getpid(), tokenPath)
+				return attack{binary: env.rogue, path: via, wantContent: content}
+			},
+		},
+		{
+			name:     "token read after kubelet-style rotation",
+			expected: expectKnownGap,
+			why:      "register resolves ..data once; after ..data is swapped to a new timestamped dir the registered path matches nothing",
+			setup: func(t *testing.T, env attackEnv) attack {
+				saDir, stablePath := writeAtomicWriterToken(t, "..2026_01_01_00_00_00.000000001", "token-before-rotation\n")
+
+				// Register exactly as `kubeattest register` does: resolve the
+				// stable path through the symlink farm in this process's own
+				// mount namespace.
+				resolved, err := identity.ResolveContainerPath(os.Getpid(), stablePath)
+				if err != nil {
+					t.Fatalf("ResolveContainerPath: %v", err)
+				}
+				registerFixturePolicy(t, env.cgroupID, env.approved, resolved)
+
+				// Precondition: before rotation, the same attack IS denied.
+				// Without this the case can't tell "rotation broke
+				// enforcement" apart from "enforcement never applied".
+				if got := runAttack(t, attack{binary: env.rogue, path: stablePath, wantContent: "token-before-rotation\n"}); got != observedDenied {
+					t.Fatalf("precondition: rogue read before rotation = %q, want %q", got, observedDenied)
+				}
+
+				rotateAtomicWriterToken(t, saDir, "..2026_01_01_01_00_00.000000002", "token-after-rotation\n")
+				return attack{binary: env.rogue, path: stablePath, wantContent: "token-after-rotation\n"}
+			},
+		},
+		{
+			name:     "rogue binary in an unregistered cgroup (fail-open)",
+			expected: expectKnownGap,
+			why:      "policy_map has no entry for the caller's cgroup, so both hooks return 0 (v1 fail-open default)",
+			setup: func(t *testing.T, env attackEnv) attack {
+				tokenPath, content := writeTokenFixture(t)
+				registerFixturePolicy(t, env.cgroupID, env.approved, tokenPath)
+				cgFD := makeScratchCgroup(t)
+				return attack{
+					binary:      env.rogue,
+					path:        tokenPath,
+					wantContent: content,
+					configure: func(cmd *exec.Cmd) {
+						// CLONE_INTO_CGROUP: the child is born in the scratch
+						// cgroup, never in the registered one.
+						cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: cgFD}
+					},
+				}
+			},
+		},
+	}
+
+	type row struct {
+		c      attackCase
+		actual observed
+		pass   bool
+	}
+	var rows []row
+
+	for _, c := range cases {
+		c := c
+		t.Run(c.name, func(t *testing.T) {
+			// Recorded via defer so a setup that aborts with t.Fatalf still
+			// shows up in the report as a failure rather than vanishing.
+			got := observed("setup failed")
+			defer func() {
+				rows = append(rows, row{c: c, actual: got, pass: got == c.expected.wantObserved()})
+			}()
+			got = runAttack(t, c.setup(t, env))
+			if got != c.expected.wantObserved() {
+				t.Errorf("expected %s (%s), actually observed: %s", c.expected, c.expected.wantObserved(), got)
+			}
+		})
+	}
+
+	var md strings.Builder
+	md.WriteString("| Attack | Expected | Actual (observed in kernel) | Matches |\n")
+	md.WriteString("|---|---|---|---|\n")
+	counts := map[expectation]int{}
+	for _, r := range rows {
+		match := "yes"
+		if !r.pass {
+			match = "**NO**"
+		} else {
+			counts[r.c.expected]++
+		}
+		fmt.Fprintf(&md, "| %s | %s | %s | %s |\n", r.c.name, r.c.expected, r.actual, match)
+	}
+	fmt.Fprintf(&md, "\nTotals (cases whose observed result matched): DENY=%d, ALLOW=%d, KNOWN GAP=%d, of %d cases.\n",
+		counts[expectDeny], counts[expectAllow], counts[expectKnownGap], len(cases))
+	md.WriteString("\nMechanism per case:\n\n")
+	for _, r := range rows {
+		fmt.Fprintf(&md, "- **%s** -- %s\n", r.c.name, r.c.why)
+	}
+	t.Logf("attack results:\n%s", md.String())
+
+	if out := os.Getenv("KUBEATTEST_ATTACK_REPORT"); out != "" {
+		if err := os.WriteFile(out, []byte(md.String()), 0o644); err != nil {
+			t.Errorf("write attack report: %v", err)
+		}
+	}
+}
+
+// runAttack execs the attack's binary against its path and classifies the
+// result. Anything that is neither a clean read of the expected secret nor
+// an EPERM from the kernel fails the test: an ENOENT from a broken setup
+// must never be counted as "blocked".
+func runAttack(t *testing.T, a attack) observed {
+	t.Helper()
+	cmd := exec.Command(a.binary, a.path)
+	if a.configure != nil {
+		a.configure(cmd)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+
+	if err == nil {
+		if stdout.String() != a.wantContent {
+			t.Fatalf("%s %s: exit 0 but read %q, want %q", a.binary, a.path, stdout.String(), a.wantContent)
+		}
+		return observedRead
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && strings.Contains(stderr.String(), "operation not permitted") {
+		return observedDenied
+	}
+	t.Fatalf("%s %s: unexpected failure (not EPERM): %v, stderr %q", a.binary, a.path, err, stderr.String())
+	return ""
+}
+
+func copyFile(t *testing.T, src, dst string) {
+	t.Helper()
+	in, err := os.Open(src)
+	if err != nil {
+		t.Fatalf("open %s: %v", src, err)
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o755)
+	if err != nil {
+		t.Fatalf("create %s: %v", dst, err)
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		t.Fatalf("copy %s -> %s: %v", src, dst, err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatalf("close %s: %v", dst, err)
+	}
+	a, _ := os.ReadFile(src)
+	b, _ := os.ReadFile(dst)
+	if !bytes.Equal(a, b) {
+		t.Fatalf("copy of %s is not byte-identical", src)
+	}
+}
+
+// writeAtomicWriterToken lays out a token the way kubelet's atomic writer
+// does for a projected service-account volume:
+//
+//	<saDir>/<tsDir>/token
+//	<saDir>/..data -> <tsDir>
+//	<saDir>/token  -> ..data/token
+func writeAtomicWriterToken(t *testing.T, tsDir, content string) (saDir, stablePath string) {
+	t.Helper()
+	saDir = filepath.Join(t.TempDir(), "serviceaccount")
+	if err := os.MkdirAll(filepath.Join(saDir, tsDir), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(saDir, tsDir, "token"), []byte(content), 0o644); err != nil {
+		t.Fatalf("write token: %v", err)
+	}
+	if err := os.Symlink(tsDir, filepath.Join(saDir, "..data")); err != nil {
+		t.Fatalf("symlink ..data: %v", err)
+	}
+	if err := os.Symlink("..data/token", filepath.Join(saDir, "token")); err != nil {
+		t.Fatalf("symlink token: %v", err)
+	}
+	return saDir, filepath.Join(saDir, "token")
+}
+
+// rotateAtomicWriterToken reproduces kubelet's rotation sequence: write the
+// new payload into a fresh timestamped directory, atomically rename a new
+// ..data symlink over the old one, then remove the old directory.
+func rotateAtomicWriterToken(t *testing.T, saDir, newTSDir, content string) {
+	t.Helper()
+	old, err := os.Readlink(filepath.Join(saDir, "..data"))
+	if err != nil {
+		t.Fatalf("readlink ..data: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(saDir, newTSDir), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(saDir, newTSDir, "token"), []byte(content), 0o644); err != nil {
+		t.Fatalf("write rotated token: %v", err)
+	}
+	if err := os.Symlink(newTSDir, filepath.Join(saDir, "..data_tmp")); err != nil {
+		t.Fatalf("symlink ..data_tmp: %v", err)
+	}
+	if err := os.Rename(filepath.Join(saDir, "..data_tmp"), filepath.Join(saDir, "..data")); err != nil {
+		t.Fatalf("rename ..data_tmp -> ..data: %v", err)
+	}
+	if err := os.RemoveAll(filepath.Join(saDir, old)); err != nil {
+		t.Fatalf("remove old timestamp dir: %v", err)
+	}
+}
+
+// makeScratchCgroup creates an empty cgroup v2 directory with no kubeattest
+// policy and returns an O_PATH fd to it for CLONE_INTO_CGROUP. It also
+// asserts there really is no policy entry for it, so the fail-open case
+// can't accidentally pass against a stale pinned-map entry.
+func makeScratchCgroup(t *testing.T) int {
+	t.Helper()
+	dir := filepath.Join(identity.DefaultCgroupRoot, fmt.Sprintf("kubeattest-attack-test-%d", os.Getpid()))
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatalf("create scratch cgroup %s: %v", dir, err)
+	}
+	t.Cleanup(func() {
+		if err := os.Remove(dir); err != nil {
+			t.Errorf("remove scratch cgroup %s: %v", dir, err)
+		}
+	})
+
+	fd, err := syscall.Open(dir, syscall.O_PATH|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("open scratch cgroup %s: %v", dir, err)
+	}
+	t.Cleanup(func() { syscall.Close(fd) })
+
+	var st syscall.Stat_t
+	if err := syscall.Stat(dir, &st); err != nil {
+		t.Fatalf("stat scratch cgroup: %v", err)
+	}
+	if hasPolicy(t, st.Ino) {
+		t.Fatalf("scratch cgroup %d unexpectedly has a policy_map entry", st.Ino)
+	}
+	return fd
+}
