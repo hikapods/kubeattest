@@ -1,163 +1,183 @@
 # kubeattest
 
-A Linux workload identity attestation system in Go and C. Uses eBPF and LSM hooks to
-enforce, at the kernel level, which processes inside Kubernetes pods can request or use
-cryptographic credentials.
+Restricts which binary inside a Kubernetes pod can read the pod's service-account
+token. Enforced in the kernel with BPF LSM hooks, written in Go and C.
 
-## Status: v1 vertical slice working end-to-end
+## The problem
 
-v1's credential target is the Kubernetes projected service-account-token file. Two LSM
-hooks do the enforcing: `bprm_check_security` (exec-time binary identity) and
-`file_open` (gate `open()` on the token path to only the policy-approved binary). Both
-are verified against a real kernel and a real k3s cluster -- `make test-integration`
-exercises them directly, and [`demo/run-demo.sh`](demo/run-demo.sh) runs the same
-allow/deny behavior against an actual pod's projected token.
+Every pod gets a service-account token mounted at
+`/var/run/secrets/kubernetes.io/serviceaccount/token`. Any process in the container
+can read it, so an attacker who gets code execution in the pod can steal the token
+and call the Kubernetes API as that pod. File permissions don't help, because
+processes in a container usually run as the same user.
 
-Two findings worth calling out, both confirmed against a real kernel, not assumed:
+kubeattest lets you name the one binary that may open the token. Every other process
+gets `EPERM` from the kernel.
 
-- **The token isn't where the manifest says.** Kubernetes mounts a projected
-  service-account token through kubelet's "atomic writer" symlink farm
-  (`token -> ..data/token -> ..<timestamp>/token`). When `file_open` compared paths,
-  registering the literal manifest path matched nothing and failed open for every
-  access, until `kubeattest register` started resolving the real file first (see
-  [`pkg/identity/resolve.go`](pkg/identity/resolve.go)). Confirmed against a real k3s
-  pod.
-- **Path matching missed hardlinks.** Even with the right path, a hardlink (a second
-  name for the same inode) read the token, as shown by
-  [`test/integration/attack_test.go`](test/integration/attack_test.go).
-  `file_open` now matches the token by `(dev, inode)`, which turned that case into a
-  DENY and made allowed opens about 100 ns cheaper (see
-  [Overhead](#overhead)). Inode matching has a trade-off of its own: a stale policy can
-  attach to a reused inode number. This was observed in the test suite and is
-  written up in [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md).
+## How it works
 
-A kubelet-triggered token rotation after registration is still an open limitation
-under either matching scheme -- see [`docs/ROADMAP.md`](docs/ROADMAP.md).
+```
+exec("/app/server")                      open(".../serviceaccount/token")
+        |                                          |
+        v                                          v
+ bprm_check_security hook                   file_open hook
+ - look up policy for this cgroup           - is this file the protected token?
+ - does the binary's (dev, inode)             (compared by dev, inode)
+   match the approved binary?               - was this process tagged approved?
+ - tag this process approved / not          - yes: allow    no: EPERM + audit event
+```
 
-See [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for what this does and does not
-defend against (short version: it trusts the node and the kernel; it does not defend
-against an attacker with root on the node), and [`docs/ROADMAP.md`](docs/ROADMAP.md)
-for what's next.
+1. `kubeattest run` loads two BPF LSM programs and streams audit events as JSON.
+2. `kubeattest register --pid <container pid> --binary <path> --token-path <path>`
+   writes a policy for that container's cgroup: one approved binary and one token
+   file, both identified by `(dev, inode)`.
+3. On every `exec` in that cgroup, the exec hook records whether the new program is
+   the approved binary.
+4. On every `open` of the token, the open hook allows the approved process and denies
+   everything else.
 
-## What it blocks, and what it doesn't
+The kernel side only makes allow/deny decisions. It never handles keys or does
+cryptography.
 
-`TestAttackCases` (`test/integration/attack_test.go`) runs 8 cases against the real
-hooks. 5 attacks were denied: a rogue binary, a byte-identical copy of the approved
-binary at another path, a symlink to the token, a hardlink to the token, and access
-via `/proc/<pid>/root`. 2 attacks succeeded and are documented as **known gaps**:
-reading after a kubelet-style token rotation, and a process in an unregistered
-cgroup (v1 fails open). The last case is the allowed control. See the full table and
-caveats in [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md#what-is-blocked).
+## Results
 
-## Demo transcript
+All results come from a Lima VM (Ubuntu 24.04, kernel 6.8.0-147-generic, aarch64,
+4 vCPUs) on an Apple M4 Mac, and from a local k3s cluster.
 
-`make demo` output from 2026-12-20, run in the Lima VM against k3s v1.37.2+k3s1 with
-`kubeattest run` started beforehand. The BuildKit image-build lines are trimmed and
-the real service-account JWT is redacted. Nothing else is changed.
+### Attack tests
+
+`test/integration/attack_test.go` runs each attack against the live hooks and asserts
+the outcome:
+
+| Attack | Result |
+|---|---|
+| Rogue binary reads the token | Blocked |
+| Byte-identical copy of the approved binary, different path | Blocked |
+| Symlink to the token | Blocked |
+| Hardlink to the token | Blocked |
+| Token opened via `/proc/<pid>/root/...` | Blocked |
+| Token read after kubelet-style rotation | **Not blocked** (known gap) |
+| Process in a cgroup with no policy | **Not blocked** (known gap, fail-open) |
+| Approved binary reads the token (control) | Allowed |
+
+5 attacks blocked, 2 known gaps. Full table, mechanisms and caveats:
+[`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md#what-is-blocked).
+
+### Overhead
+
+`open()` latency on the token, enforcer off vs on, p50 over 20 repetitions of 20,000
+opens (`make bench`). Two runs, shown as run 1 / run 2:
+
+| | Enforcer off | Enforcer on | Added |
+|---|---:|---:|---:|
+| Allowed open (approved binary) | 1338 / 1334 ns | 1798 / 1793 ns | +460 / +459 ns (+34%) |
+| Denied open (rogue binary) | 1337 / 1334 ns | 1504 / 1461 ns | +167 / +127 ns |
+
+The previous path-matching version added +570 / +546 ns per allowed open in the same
+session. p50 is reported because the mean was not reproducible between runs on the
+VM. These numbers come from a laptop VM, not a tuned server. Raw output:
+[`docs/benchmark-results.md`](docs/benchmark-results.md).
+
+## Demo
+
+`make demo` builds an image with two copies of the same reader binary, starts a pod,
+registers one copy as approved, and runs both against the pod's real token. The
+output below is trimmed (`...`) and the JWT is redacted. The `operation not
+permitted` line comes from the full pod log, because the demo script filters it out.
 
 ```
 $ make demo
-./demo/run-demo.sh
-=== building kubeattest ===
-=== building demo image ===
-[... BuildKit output trimmed ...]
-Loaded image: docker.io/library/kubeattest-demo:dev
-=== (re)creating demo pod ===
-=== resolving the demo pod's container PID ===
-container PID: 387601
 === registering policy (well inside entrypoint.sh's 15s wait) ===
-registered policy: cgroup 217091 may open "/var/run/secrets/kubernetes.io/serviceaccount/..2026_12_21_02_58_19.1673262224/token" (resolved from "/var/run/secrets/kubernetes.io/serviceaccount/token"; token dev=44 ino=4) only via /proc/387601/root/approved-reader (dev=56 ino=1109452 sha256=9140dc905197a9a17e384f675f9fa1f00f1407b6a79766c8aec39dce42385d49)
-=== waiting for the pod's demo sequence to finish ===
+registered policy: cgroup 217091 may open ".../serviceaccount/..2026_12_21_02_58_19.1673262224/token"
+  (resolved from ".../serviceaccount/token"; token dev=44 ino=4)
+  only via /proc/387601/root/approved-reader (dev=56 ino=1109452 sha256=9140dc90...)
 === pod logs ===
 === approved-reader (expect success) ===
 <JWT redacted>approved-reader exit: 0
 === rogue-reader (expect EPERM / permission denied) ===
+open /var/run/secrets/kubernetes.io/serviceaccount/token: operation not permitted
 rogue-reader exit: 1
-=== demo sequence complete; sleeping so the pod stays inspectable ===
 ```
 
-(The approved reader prints the token with no trailing newline, so it runs into the
-`exit:` line. The token directory's timestamp is kubelet's, in UTC.) The `grep` in
-`run-demo.sh` hides the rogue reader's error. The full pod log shows `open
-/var/run/secrets/kubernetes.io/serviceaccount/token: operation not permitted`. The
-enforcer's `file_open` audit events for the same run:
+Audit events from `kubeattest run` for the same pod:
 
 ```
-{"cgroup_id":217091,"decision":"allow","hook":"file_open","path":"/var/run/secrets/kubernetes.io/serviceaccount/..2026_12_21_02_58_19.1673262224/token","pid_tgid":1665154526079603}
-{"cgroup_id":217091,"decision":"deny","hook":"file_open","path":"/var/run/secrets/kubernetes.io/serviceaccount/..2026_12_21_02_58_19.1673262224/token","pid_tgid":1665176000916088}
+{"cgroup_id":217091,"decision":"allow","hook":"file_open","path":".../..2026_12_21_02_58_19.1673262224/token","pid_tgid":1665154526079603}
+{"cgroup_id":217091,"decision":"deny","hook":"file_open","path":".../..2026_12_21_02_58_19.1673262224/token","pid_tgid":1665176000916088}
 ```
 
-On ALLOW the event's `path` is the registered path. On DENY it is whatever name the
-caller actually opened, from `bpf_d_path()`, so an alias such as a hardlink shows up as
-itself.
+## Limitations
 
-## Overhead
+- **Root on the node is out of scope.** Root can move processes between cgroups or
+  unload the BPF programs. SPIRE draws the same line
+  ([spiffe/spire#7322](https://github.com/spiffe/spire/issues/7322)).
+- **Fail-open.** A cgroup with no registered policy is not enforced at all.
+- **Token rotation.** When kubelet rotates the token it writes a new file, and the
+  policy stops matching until `register` is run again.
+- **Identity is the binary, not the caller.** A process that can run the approved
+  binary with its own arguments gets that binary's access.
+- **Manual registration.** `register` must run after the container starts and before
+  its first `exec` of the approved binary. The demo uses a sleep for this.
+- **Inode reuse.** If a protected file is deleted while its policy is still
+  registered, a new file that reuses the inode number becomes protected instead. This
+  happened in the test suite on ext4.
 
-`make bench` measures `open()`+`close()` latency on a token behind a kubelet-style
-symlink farm on tmpfs: 20 repetitions × 20,000 timed opens per configuration, with
-enforcer-off and enforcer-on runs alternating. Below are four runs made back-to-back
-in one session: two of the current inode-matching build, and two of the previous
-path-matching build (commit `47df3a9`) for comparison. All figures are p50.
+The full list, including untested items, is in
+[`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md).
 
-| | Inode run 1 | Inode run 2 | Path run 1 | Path run 2 |
-|---|---:|---:|---:|---:|
-| Allowed open, added latency | +460 ns (+34.4%) | +459 ns (+34.4%) | +570 ns (+43.7%) | +546 ns (+40.8%) |
-| Denied open, added latency | +167 ns (+12.5%) | +127 ns (+9.5%) | +153 ns (+11.7%) | +168 ns (+12.6%) |
+## Running it
 
-The baseline (enforcer off) p50 is about 1.3 µs in every run. Under inode matching the
-means agree with p50 (+37.7% and +40.2% on allowed opens) and the per-rep spread is
-small. In an earlier session, the mean of a path-matching run swung between +10.5% and
-+56.7%. That's why the tables lead with p50.
-
-Where the remaining ~460 ns goes has not been profiled. Opens of *other* files in a
-registered cgroup aren't measured either. They no longer pay for a `bpf_d_path()`
-walk, but no benchmark covers them yet. Environment: Linux 6.8.0-147-generic aarch64
-(Ubuntu 24.04.5), Lima 2.3.0 `vz` VM with 4 vCPUs and 4 GiB, on an Apple M4 Mac
-(10 cores, 16 GiB). k3s was running and nothing was pinned. These are numbers from a
-laptop VM, not a server benchmark. Full output for every run:
-[`docs/benchmark-results.md`](docs/benchmark-results.md).
-
-## Why eBPF/LSM, and why not do cryptography there
-
-A real company (Riptides) tried combining SPIFFE-style cryptographic workload identity
-with synchronous in-kernel enforcement and had to abandon pure eBPF for a custom kernel
-module -- eBPF cannot generate keypairs, build a CSR, or do a TLS handshake; no
-workaround exists inside the verifier. kubeattest's kernel side only ever makes
-ALLOW/DENY decisions on a credential *request* (an `open()` call); it never performs
-cryptography. v1's protected "credential" is simply the real, already-signed
-Kubernetes service-account JWT -- no SPIFFE SVID issuance yet. That stays as the
-project's real differentiator for later: SPIRE-style identity issuance with the
-*request* enforced via LSM-BPF, without dropping to a custom kernel module, appears to
-be a genuinely unexplored combination.
-
-## Building and testing
-
-This project has a hard split between code that touches BPF (needs root, Linux, and a
-kernel with BPF LSM active) and pure decision/data logic (testable anywhere, including
-macOS). `go generate` (bpf2go, which compiles the C side) must run on Linux with clang
-and kernel headers available -- but its output is committed to the repo: both the
-generated `*_bpfel.go` / `*_bpfeb.go` wrapper files *and* the `*_bpfel.o` / `*_bpfeb.o`
-compiled BPF object files they `//go:embed`. (Only the wrapper files being committed
-isn't enough -- `go:embed` needs the actual object bytes present on disk at build time,
-and there's no clang on macOS to produce them.) With both committed, plain `go build` /
-`go test` for everything except the integration suite works on any machine with no
-clang/libbpf present, including this project's Mac development host.
+Requires Linux with `CONFIG_BPF_LSM=y` and `bpf` in `/sys/kernel/security/lsm`, plus
+root. On macOS, use the Lima VM described in
+[`docs/DEV_ENVIRONMENT.md`](docs/DEV_ENVIRONMENT.md).
 
 ```bash
-make test             # host-safe: pure Go logic, runs anywhere, no root needed
-make test-integration  # real kernel, root required -- run inside the Lima VM only
-make generate          # regenerate bpf2go output from bpf/*.bpf.c -- run inside the VM
-make demo              # end-to-end demo against a local k3s cluster -- run inside the VM
-make bench             # open() latency, enforcer off vs on -- run inside the VM
+make test              # unit tests, any OS, no root
+make test-integration  # loads the real hooks; root, inside the VM
+make demo              # end-to-end on k3s; start `sudo bin/kubeattest run` first
+make bench             # open() latency, enforcer off vs on
+make generate          # rebuild BPF objects from bpf/*.bpf.c (needs clang)
 ```
 
-### Dev environment
+The compiled BPF objects (`pkg/enforcer/*_bpfel.o`) are committed, so `go build` and
+`make test` work without clang. Only `make generate` needs the BPF toolchain.
 
-BPF LSM needs a real Linux kernel with `CONFIG_BPF_LSM=y` *and* `bpf` present in the
-active LSM list (`cat /sys/kernel/security/lsm`) -- not available on macOS. Development
-happens in a [Lima](https://lima-vm.io/) Ubuntu 24.04 ARM64 VM; see
-[`docs/DEV_ENVIRONMENT.md`](docs/DEV_ENVIRONMENT.md) for setup.
+## Layout
+
+```
+bpf/                 BPF C: enforcer.bpf.c (the two hooks), common.h (shared structs)
+cmd/kubeattest/      CLI: preflight, register, run
+pkg/enforcer/        load/attach programs, write policy, decode audit events
+pkg/identity/        cgroup IDs, dev/inode encoding, path resolution inside a container
+pkg/preflight/       checks that the host can attach BPF LSM programs
+test/integration/    root-only tests against the real kernel, incl. the attack suite
+test/benchmark/      open() latency benchmark
+test/fixtures/       small reader and benchmark binaries used by tests and the demo
+demo/                pod manifest, image, and demo script
+docs/                threat model, roadmap, dev setup, benchmark output
+```
+
+## Design notes
+
+**The token path in the manifest isn't the real path.** Kubelet mounts the token
+through symlinks (`token -> ..data/token -> ..<timestamp>/token`). The first version
+registered the manifest path, matched nothing, and silently allowed every open.
+`register` now resolves the real file inside the container's mount namespace
+([`pkg/identity/resolve.go`](pkg/identity/resolve.go)).
+
+**Path matching missed hardlinks.** Comparing the opened path against a registered
+string let a hardlink read the token. Matching by `(dev, inode)` blocked it and also
+removed a path lookup from every open in a registered pod.
+
+**Kernel and userspace encode device numbers differently.** `stat()` reported device
+64769 for the same disk the kernel calls 265289729. Comparing them raw failed every
+match ([`pkg/identity/devino.go`](pkg/identity/devino.go)).
+
+**No cryptography in eBPF.** eBPF can't generate keys, build a CSR, or run a TLS
+handshake. kubeattest keeps the kernel side to allow/deny on a credential request.
+Next on the [roadmap](docs/ROADMAP.md) is gating a SPIRE Workload API socket the same
+way.
 
 ## License
 
-Apache-2.0, see [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](LICENSE).
