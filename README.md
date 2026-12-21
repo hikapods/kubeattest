@@ -13,16 +13,26 @@ are verified against a real kernel and a real k3s cluster -- `make test-integrat
 exercises them directly, and [`demo/run-demo.sh`](demo/run-demo.sh) runs the same
 allow/deny behavior against an actual pod's projected token.
 
-One finding worth calling out: `file_open`'s path comparison has to match
-`bpf_d_path()`'s fully-*resolved* path, not the stable path a pod manifest names.
-Kubernetes mounts a projected service-account token through kubelet's "atomic writer"
-symlink farm (`token -> ..data/token -> ..<timestamp>/token`), so the path the kernel
-actually reports at open time runs through that timestamped directory -- registering
-the literal manifest path matched nothing and failed open for every access until
-`kubeattest register` started resolving it first (see
-[`pkg/identity/resolve.go`](pkg/identity/resolve.go)). Confirmed against a real k3s
-pod, not assumed; a kubelet-triggered token rotation after registration is a related,
-still-open limitation -- see [`docs/ROADMAP.md`](docs/ROADMAP.md).
+Two findings worth calling out, both confirmed against a real kernel, not assumed:
+
+- **The token isn't where the manifest says.** Kubernetes mounts a projected
+  service-account token through kubelet's "atomic writer" symlink farm
+  (`token -> ..data/token -> ..<timestamp>/token`). When `file_open` compared paths,
+  registering the literal manifest path matched nothing and failed open for every
+  access, until `kubeattest register` started resolving the real file first (see
+  [`pkg/identity/resolve.go`](pkg/identity/resolve.go)). Confirmed against a real k3s
+  pod.
+- **Path matching missed hardlinks.** Even with the right path, a hardlink (a second
+  name for the same inode) read the token, as shown by
+  [`test/integration/attack_test.go`](test/integration/attack_test.go).
+  `file_open` now matches the token by `(dev, inode)`, which turned that case into a
+  DENY and made allowed opens about 100 ns cheaper (see
+  [Overhead](#overhead)). Inode matching has a trade-off of its own: a stale policy can
+  attach to a reused inode number. This was observed in the test suite and is
+  written up in [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md).
+
+A kubelet-triggered token rotation after registration is still an open limitation
+under either matching scheme -- see [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 See [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for what this does and does not
 defend against (short version: it trusts the node and the kernel; it does not defend
@@ -32,12 +42,12 @@ for what's next.
 ## What it blocks, and what it doesn't
 
 `TestAttackCases` (`test/integration/attack_test.go`) runs 8 cases against the real
-hooks. 4 attacks were denied: a rogue binary, a byte-identical copy of the approved
-binary at another path, a symlink to the token, and access via `/proc/<pid>/root`.
-3 attacks succeeded and are documented as **known gaps**: a hardlink to the token,
-reading after a kubelet-style token rotation, and a process in an unregistered cgroup
-(v1 fails open). The last case is the allowed control. See the full table and caveats
-in [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md#what-is-blocked).
+hooks. 5 attacks were denied: a rogue binary, a byte-identical copy of the approved
+binary at another path, a symlink to the token, a hardlink to the token, and access
+via `/proc/<pid>/root`. 2 attacks succeeded and are documented as **known gaps**:
+reading after a kubelet-style token rotation, and a process in an unregistered
+cgroup (v1 fails open). The last case is the allowed control. See the full table and
+caveats in [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md#what-is-blocked).
 
 ## Demo transcript
 
@@ -54,53 +64,57 @@ $ make demo
 Loaded image: docker.io/library/kubeattest-demo:dev
 === (re)creating demo pod ===
 === resolving the demo pod's container PID ===
-container PID: 377917
+container PID: 387601
 === registering policy (well inside entrypoint.sh's 15s wait) ===
-registered policy: cgroup 214907 may open "/var/run/secrets/kubernetes.io/serviceaccount/..2026_12_20_23_51_49.3960364868/token" (resolved from "/var/run/secrets/kubernetes.io/serviceaccount/token") only via /proc/377917/root/approved-reader (dev=56 ino=1109452 sha256=9140dc905197a9a17e384f675f9fa1f00f1407b6a79766c8aec39dce42385d49)
+registered policy: cgroup 217091 may open "/var/run/secrets/kubernetes.io/serviceaccount/..2026_12_21_02_58_19.1673262224/token" (resolved from "/var/run/secrets/kubernetes.io/serviceaccount/token"; token dev=44 ino=4) only via /proc/387601/root/approved-reader (dev=56 ino=1109452 sha256=9140dc905197a9a17e384f675f9fa1f00f1407b6a79766c8aec39dce42385d49)
 === waiting for the pod's demo sequence to finish ===
 === pod logs ===
 === approved-reader (expect success) ===
-eyJhbGciOiJSUzI1NiIs<...JWT redacted...>approved-reader exit: 0
+<JWT redacted>approved-reader exit: 0
 === rogue-reader (expect EPERM / permission denied) ===
 rogue-reader exit: 1
 === demo sequence complete; sleeping so the pod stays inspectable ===
 ```
 
 (The approved reader prints the token with no trailing newline, so it runs into the
-`exit:` line.) The `grep` in `run-demo.sh` hides the rogue reader's error. The full pod
-log shows `open /var/run/secrets/kubernetes.io/serviceaccount/token: operation not
-permitted`. The enforcer's audit stream for the same run, filtered to the pod's
-cgroup:
+`exit:` line. The token directory's timestamp is kubelet's, in UTC.) The `grep` in
+`run-demo.sh` hides the rogue reader's error. The full pod log shows `open
+/var/run/secrets/kubernetes.io/serviceaccount/token: operation not permitted`. The
+enforcer's `file_open` audit events for the same run:
 
 ```
-{"cgroup_id":214907,"decision":"allow","hook":"exec","path":"","pid_tgid":1623536292971673}
-{"cgroup_id":214907,"decision":"allow","hook":"file_open","path":"/var/run/secrets/kubernetes.io/serviceaccount/..2026_12_20_23_51_49.3960364868/token","pid_tgid":1623536292971673}
-{"cgroup_id":214907,"decision":"deny","hook":"exec","path":"","pid_tgid":1623557767808158}
-{"cgroup_id":214907,"decision":"deny","hook":"file_open","path":"/var/run/secrets/kubernetes.io/serviceaccount/..2026_12_20_23_51_49.3960364868/token","pid_tgid":1623557767808158}
+{"cgroup_id":217091,"decision":"allow","hook":"file_open","path":"/var/run/secrets/kubernetes.io/serviceaccount/..2026_12_21_02_58_19.1673262224/token","pid_tgid":1665154526079603}
+{"cgroup_id":217091,"decision":"deny","hook":"file_open","path":"/var/run/secrets/kubernetes.io/serviceaccount/..2026_12_21_02_58_19.1673262224/token","pid_tgid":1665176000916088}
 ```
+
+On ALLOW the event's `path` is the registered path. On DENY it is whatever name the
+caller actually opened, from `bpf_d_path()`, so an alias such as a hardlink shows up as
+itself.
 
 ## Overhead
 
 `make bench` measures `open()`+`close()` latency on a token behind a kubelet-style
 symlink farm on tmpfs: 20 repetitions × 20,000 timed opens per configuration, with
-enforcer-off and enforcer-on runs alternating. Two identical runs were made. Their
-p50 figures agree; their means do not, because outlier repetitions on the VM move
-the mean. So quote p50.
+enforcer-off and enforcer-on runs alternating. Below are four runs made back-to-back
+in one session: two of the current inode-matching build, and two of the previous
+path-matching build (commit `47df3a9`) for comparison. All figures are p50.
 
-| | Run 1 | Run 2 |
-|---|---:|---:|
-| Allowed open, p50 off -> on | 1334 -> 1876 ns (+40.6%) | 1291 -> 1874 ns (+45.2%) |
-| Denied open, p50 off -> on | 1334 -> 1501 ns (+12.5%) | 1291 -> 1458 ns (+12.9%) |
-| Allowed open, p99 off -> on | 4252 -> 5419 ns (+27.4%) | 3207 -> 5539 ns (+72.7%) |
-| Allowed open, mean off -> on | 1966 -> 2173 ns (+10.5%) | 1406 -> 2202 ns (+56.7%) |
+| | Inode run 1 | Inode run 2 | Path run 1 | Path run 2 |
+|---|---:|---:|---:|---:|
+| Allowed open, added latency | +460 ns (+34.4%) | +459 ns (+34.4%) | +570 ns (+43.7%) | +546 ns (+40.8%) |
+| Denied open, added latency | +167 ns (+12.5%) | +127 ns (+9.5%) | +153 ns (+11.7%) | +168 ns (+12.6%) |
 
-In absolute terms, the allowed-open overhead is roughly 0.54-0.58 µs (542 ns and 583 ns) per open of the
-protected path at p50. Most of it is plausibly the `bpf_d_path()` plus the 256-byte
-path comparison that runs only for registered cgroups, but that breakdown has not
-been profiled. Environment: Linux 6.8.0-147-generic aarch64 (Ubuntu 24.04.5), Lima
-2.3.0 `vz` VM with 4 vCPUs and 4 GiB, on an Apple M4 Mac (10 cores, 16 GiB). k3s was
-running and nothing was pinned. These are numbers from a laptop VM, not a server
-benchmark. Full output, including p99 and per-rep spread for every configuration:
+The baseline (enforcer off) p50 is about 1.3 µs in every run. Under inode matching the
+means agree with p50 (+37.7% and +40.2% on allowed opens) and the per-rep spread is
+small. In an earlier session, the mean of a path-matching run swung between +10.5% and
++56.7%. That's why the tables lead with p50.
+
+Where the remaining ~460 ns goes has not been profiled. Opens of *other* files in a
+registered cgroup aren't measured either. They no longer pay for a `bpf_d_path()`
+walk, but no benchmark covers them yet. Environment: Linux 6.8.0-147-generic aarch64
+(Ubuntu 24.04.5), Lima 2.3.0 `vz` VM with 4 vCPUs and 4 GiB, on an Apple M4 Mac
+(10 cores, 16 GiB). k3s was running and nothing was pinned. These are numbers from a
+laptop VM, not a server benchmark. Full output for every run:
 [`docs/benchmark-results.md`](docs/benchmark-results.md).
 
 ## Why eBPF/LSM, and why not do cryptography there
