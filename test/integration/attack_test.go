@@ -371,7 +371,7 @@ func rotateAtomicWriterToken(t *testing.T, saDir, newTSDir, content string) {
 }
 
 // makeScratchCgroup creates an empty cgroup v2 directory with no kubeattest
-// policy and returns an O_PATH fd to it for CLONE_INTO_CGROUP. It also
+// policy and returns a directory fd to it for CLONE_INTO_CGROUP. It also
 // asserts there really is no policy entry for it, so the fail-open case
 // can't accidentally pass against a stale pinned-map entry.
 func makeScratchCgroup(t *testing.T) int {
@@ -386,7 +386,11 @@ func makeScratchCgroup(t *testing.T) int {
 		}
 	})
 
-	fd, err := syscall.Open(dir, syscall.O_PATH|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	// O_RDONLY, not O_PATH: CLONE_INTO_CGROUP accepts either, but Go's
+	// frozen syscall package defines O_PATH only on some architectures
+	// (present on arm64, missing on amd64), so O_PATH broke the build on
+	// x86_64. Caught by CI's `go vet -tags integration` on linux/amd64.
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		t.Fatalf("open scratch cgroup %s: %v", dir, err)
 	}
