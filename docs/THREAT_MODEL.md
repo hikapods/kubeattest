@@ -44,6 +44,70 @@ trying to read its credential.
 - Defense against a kernel compromise, a compromised container runtime, or a malicious
   node itself.
 
+## What is blocked
+
+The table below is the output of `TestAttackCases` (`test/integration/attack_test.go`),
+run against the real attached LSM hooks on the Lima dev VM (kernel 6.8.0-147-generic,
+aarch64) on 2026-12-20. It is pasted unedited. To regenerate it:
+`sudo env "PATH=$PATH" KUBEATTEST_ATTACK_REPORT=/tmp/attack-report.md go test -tags integration -run TestAttackCases ./test/integration/`.
+A case's "Expected" is asserted, not just reported. If a KNOWN GAP is ever closed, or a
+DENY starts letting the read through, the test fails until this table is updated.
+
+**KNOWN GAP means the attack succeeded: the token was read.** These are limitations,
+not blocks.
+
+| Attack | Expected | Actual (observed in kernel) | Matches |
+|---|---|---|---|
+| control: approved binary reads the token | ALLOW | token contents read | yes |
+| rogue binary reads the token | DENY | open() denied with EPERM | yes |
+| approved binary copied to another path | DENY | open() denied with EPERM | yes |
+| symlink to the token | DENY | open() denied with EPERM | yes |
+| hardlink to the token | KNOWN GAP | token contents read | yes |
+| token opened via /proc/<pid>/root | DENY | open() denied with EPERM | yes |
+| token read after kubelet-style rotation | KNOWN GAP | token contents read | yes |
+| rogue binary in an unregistered cgroup (fail-open) | KNOWN GAP | token contents read | yes |
+
+Totals (cases whose observed result matched): DENY=4, ALLOW=1, KNOWN GAP=3, of 8 cases.
+
+Mechanism per case:
+
+- **control: approved binary reads the token** -- exec hook tags the registered (dev, inode); file_open allows it
+- **rogue binary reads the token** -- rogue binary's (dev, inode) does not match policy, so file_open returns -EPERM
+- **approved binary copied to another path** -- a byte-identical copy is a new inode; identity is (dev, inode), not content
+- **symlink to the token** -- bpf_d_path reports the symlink's resolved target, which is the registered path
+- **hardlink to the token** -- a hardlink is a second name for the same inode; bpf_d_path reports that name, so the path comparison misses
+- **token opened via /proc/<pid>/root** -- the magic link resolves to the same dentry; bpf_d_path reports the registered path
+- **token read after kubelet-style rotation** -- register resolves ..data once; after ..data is swapped to a new timestamped dir the registered path matches nothing
+- **rogue binary in an unregistered cgroup (fail-open)** -- policy_map has no entry for the caller's cgroup, so both hooks return 0 (v1 fail-open default)
+
+### How the test conditions differ from a real pod
+
+- These cases run against a fixture token in the test process's own cgroup on the VM,
+  not inside a pod. The pod-level demo (`make demo`) covers only the rogue-binary case
+  against a real projected token.
+- **Hardlink:** in a real pod the service-account volume is mounted read-only, and
+  `link(2)` cannot cross mount points, so this gap is probably not reachable from
+  inside the container. That has **not** been tested in a pod. The underlying weakness
+  is real either way: enforcement compares a path, not an inode.
+- **`/proc/<pid>/root`:** tested only from within the same mount namespace. A process
+  in a different cgroup reaching in through `/proc/<pid>/root` (for example, from the
+  node) is the unregistered-cgroup case, which fails open.
+- **Rotation:** simulated with the same `..data` rename sequence kubelet's atomic writer
+  uses, not with a real kubelet rotation.
+
+### Not covered by any test (from reading the code, unverified)
+
+- **Attacker runs the approved binary itself.** Identity is "which binary is running",
+  not "who invoked it". A rogue process that can exec the approved binary with
+  arguments of its choosing gets that binary's access. By design this would be allowed.
+- **Stale `proc_approved_map` entries.** Entries are keyed by `pid_tgid` and are never
+  removed when a process exits. If a new process inherits a recycled PID by `fork()`
+  without exec'ing, it could inherit the old approval. Untested.
+- **Multithreaded approved binaries.** Approval is recorded for the exec'ing thread's
+  `pid_tgid` only. An `open()` from any other thread of the approved process would be
+  denied (a false deny, not a bypass). The benchmark's worker pins itself to its main
+  thread for this reason.
+
 ## Known v1 limitation: fail-open by default
 
 A cgroup with no registered policy is **completely unenforced** -- both LSM hooks

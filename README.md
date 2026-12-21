@@ -29,6 +29,80 @@ defend against (short version: it trusts the node and the kernel; it does not de
 against an attacker with root on the node), and [`docs/ROADMAP.md`](docs/ROADMAP.md)
 for what's next.
 
+## What it blocks, and what it doesn't
+
+`TestAttackCases` (`test/integration/attack_test.go`) runs 8 cases against the real
+hooks. 4 attacks were denied: a rogue binary, a byte-identical copy of the approved
+binary at another path, a symlink to the token, and access via `/proc/<pid>/root`.
+3 attacks succeeded and are documented as **known gaps**: a hardlink to the token,
+reading after a kubelet-style token rotation, and a process in an unregistered cgroup
+(v1 fails open). The last case is the allowed control. See the full table and caveats
+in [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md#what-is-blocked).
+
+## Demo transcript
+
+`make demo` output from 2026-12-20, run in the Lima VM against k3s v1.37.2+k3s1 with
+`kubeattest run` started beforehand. The BuildKit image-build lines are trimmed and
+the real service-account JWT is redacted. Nothing else is changed.
+
+```
+$ make demo
+./demo/run-demo.sh
+=== building kubeattest ===
+=== building demo image ===
+[... BuildKit output trimmed ...]
+Loaded image: docker.io/library/kubeattest-demo:dev
+=== (re)creating demo pod ===
+=== resolving the demo pod's container PID ===
+container PID: 377917
+=== registering policy (well inside entrypoint.sh's 15s wait) ===
+registered policy: cgroup 214907 may open "/var/run/secrets/kubernetes.io/serviceaccount/..2026_12_20_23_51_49.3960364868/token" (resolved from "/var/run/secrets/kubernetes.io/serviceaccount/token") only via /proc/377917/root/approved-reader (dev=56 ino=1109452 sha256=9140dc905197a9a17e384f675f9fa1f00f1407b6a79766c8aec39dce42385d49)
+=== waiting for the pod's demo sequence to finish ===
+=== pod logs ===
+=== approved-reader (expect success) ===
+eyJhbGciOiJSUzI1NiIs<...JWT redacted...>approved-reader exit: 0
+=== rogue-reader (expect EPERM / permission denied) ===
+rogue-reader exit: 1
+=== demo sequence complete; sleeping so the pod stays inspectable ===
+```
+
+(The approved reader prints the token with no trailing newline, so it runs into the
+`exit:` line.) The `grep` in `run-demo.sh` hides the rogue reader's error. The full pod
+log shows `open /var/run/secrets/kubernetes.io/serviceaccount/token: operation not
+permitted`. The enforcer's audit stream for the same run, filtered to the pod's
+cgroup:
+
+```
+{"cgroup_id":214907,"decision":"allow","hook":"exec","path":"","pid_tgid":1623536292971673}
+{"cgroup_id":214907,"decision":"allow","hook":"file_open","path":"/var/run/secrets/kubernetes.io/serviceaccount/..2026_12_20_23_51_49.3960364868/token","pid_tgid":1623536292971673}
+{"cgroup_id":214907,"decision":"deny","hook":"exec","path":"","pid_tgid":1623557767808158}
+{"cgroup_id":214907,"decision":"deny","hook":"file_open","path":"/var/run/secrets/kubernetes.io/serviceaccount/..2026_12_20_23_51_49.3960364868/token","pid_tgid":1623557767808158}
+```
+
+## Overhead
+
+`make bench` measures `open()`+`close()` latency on a token behind a kubelet-style
+symlink farm on tmpfs: 20 repetitions × 20,000 timed opens per configuration, with
+enforcer-off and enforcer-on runs alternating. Two identical runs were made. Their
+p50 figures agree; their means do not, because outlier repetitions on the VM move
+the mean. So quote p50.
+
+| | Run 1 | Run 2 |
+|---|---:|---:|
+| Allowed open, p50 off -> on | 1334 -> 1876 ns (+40.6%) | 1291 -> 1874 ns (+45.2%) |
+| Denied open, p50 off -> on | 1334 -> 1501 ns (+12.5%) | 1291 -> 1458 ns (+12.9%) |
+| Allowed open, p99 off -> on | 4252 -> 5419 ns (+27.4%) | 3207 -> 5539 ns (+72.7%) |
+| Allowed open, mean off -> on | 1966 -> 2173 ns (+10.5%) | 1406 -> 2202 ns (+56.7%) |
+
+In absolute terms, the allowed-open overhead is roughly 0.54-0.58 µs (542 ns and 583 ns) per open of the
+protected path at p50. Most of it is plausibly the `bpf_d_path()` plus the 256-byte
+path comparison that runs only for registered cgroups, but that breakdown has not
+been profiled. Environment: Linux 6.8.0-147-generic aarch64 (Ubuntu 24.04.5), Lima
+2.3.0 `vz` VM with 4 vCPUs and 4 GiB, on an Apple M4 Mac (10 cores, 16 GiB). k3s was
+running and nothing was pinned. These are numbers from a laptop VM, not a server
+benchmark. Full output, including p99 and per-rep spread for every configuration:
+[`docs/benchmark-results.md`](docs/benchmark-results.md).
+
 ## Why eBPF/LSM, and why not do cryptography there
 
 A real company (Riptides) tried combining SPIFFE-style cryptographic workload identity
@@ -60,6 +134,7 @@ make test             # host-safe: pure Go logic, runs anywhere, no root needed
 make test-integration  # real kernel, root required -- run inside the Lima VM only
 make generate          # regenerate bpf2go output from bpf/*.bpf.c -- run inside the VM
 make demo              # end-to-end demo against a local k3s cluster -- run inside the VM
+make bench             # open() latency, enforcer off vs on -- run inside the VM
 ```
 
 ### Dev environment
