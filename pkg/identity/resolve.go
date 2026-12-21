@@ -28,13 +28,13 @@ const maxSymlinkDepth = 40
 // This exists because of a real, substantive finding, not a hypothetical:
 // Kubernetes mounts a projected service-account token via an "atomic
 // writer" symlink farm (token -> ..data/token -> ..<timestamp>/token), not
-// a plain file. bpf_d_path() at file_open time reports the fully-resolved
-// real path through the timestamped directory, never the stable path a
-// pod manifest names -- registering policy against the literal symlink
-// path silently never matched anything in bpf/enforcer.bpf.c's
-// check_file_open, which fails open for every access to the token.
-// Confirmed against a real k3s cluster serving a real projected token, not
-// assumed -- see demo/run-demo.sh, which calls this before registering.
+// a plain file. When bpf/enforcer.bpf.c's check_file_open matched the token
+// by path, bpf_d_path() reported the fully-resolved path through the
+// timestamped directory, so registering the literal manifest path silently
+// never matched anything and failed open for every access -- confirmed
+// against a real k3s cluster. check_file_open now matches by (dev, inode);
+// `kubeattest register` still uses this to find the real token file to
+// stat and to record its path for audit.
 func ResolveContainerPath(pid int, path string) (string, error) {
 	resolved, err := resolveUnderRoot(fmt.Sprintf("/proc/%d/root", pid), path)
 	if err != nil {

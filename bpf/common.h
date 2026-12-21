@@ -17,15 +17,26 @@
 #define TOKEN_PATH_MAX 256
 
 // policy_value is keyed by cgroup ID in policy_map. dev/ino identify the one
-// binary allowed to open token_path for that cgroup -- this is the only check
-// actually made in-kernel. sha256 is recorded for audit/reporting only: eBPF
-// cannot hash file contents in-kernel (no bounded-loop-friendly SHA256 helper),
-// so content-hash verification is inherently a userspace-time check, done once
-// by `kubeattest register` when the policy is authored, not a live in-kernel
+// binary allowed to open the protected token for that cgroup; token_dev/
+// token_ino identify the token file itself. Both pairs use the kernel's
+// internal dev_t encoding (see pkg/identity/devino.go).
+//
+// The token is matched by inode, not by path: a path comparison against
+// bpf_d_path() missed hardlinks (a second name for the same inode -- see the
+// "hardlink to the token" case in test/integration/attack_test.go, which read
+// the token while matching was path-based) and cost a d_path walk on every
+// open() in a registered cgroup. token_path is kept for audit/reporting only.
+//
+// sha256 is likewise audit/reporting only: eBPF cannot hash file contents
+// in-kernel (no bounded-loop-friendly SHA256 helper), so content-hash
+// verification is inherently a userspace-time check, done once by
+// `kubeattest register` when the policy is authored, not a live in-kernel
 // re-hash on every exec.
 struct policy_value {
 	__u32 dev;
 	__u64 ino;
+	__u32 token_dev;
+	__u64 token_ino;
 	char token_path[TOKEN_PATH_MAX];
 	__u8 sha256[32];
 };
@@ -53,6 +64,9 @@ struct audit_event {
 	__u64 pid_tgid;
 	__u8 hook;     // HOOK_EXEC or HOOK_FILE_OPEN
 	__u8 decision; // DECISION_ALLOW or DECISION_DENY
+	// file_open events: on DENY, the name the caller actually opened (from
+	// bpf_d_path, so an alias like a hardlink shows up as itself); on ALLOW,
+	// the policy's registered token_path. Empty for exec events.
 	char path[TOKEN_PATH_MAX];
 };
 

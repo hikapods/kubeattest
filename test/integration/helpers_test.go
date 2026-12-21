@@ -84,16 +84,38 @@ func mustOwnCgroupID(t *testing.T) uint64 {
 	return id
 }
 
-// registerFixturePolicy stats approvedBinary for its (dev, ino) identity and
-// writes a policy_map entry naming it the only binary allowed to open
-// tokenPath within the test process's own cgroup.
+// registerFixturePolicy stats approvedBinary and tokenPath for their (dev,
+// ino) identities and writes a policy_map entry naming approvedBinary the
+// only binary allowed to open that token file within the test process's
+// own cgroup.
+//
+// The entry is removed when t finishes. That matters for correctness, not
+// just tidiness: the kernel matches the token by inode, and the fixture
+// token is deleted with t's TempDir. On ext4 (/tmp in the dev VM) a freed
+// inode number is reused almost immediately, so a leftover entry made the
+// next test's unrelated files -- its own token fixture, even `go build`'s
+// temp files -- unopenable by this (unapproved) test process. Observed for
+// real when token matching switched from path to inode. t.Cleanup runs
+// LIFO, and t.TempDir's cleanup was registered before this one, so the
+// policy is removed before the token file is.
 func registerFixturePolicy(t *testing.T, cgroupID uint64, approvedBinary, tokenPath string) {
 	t.Helper()
+	t.Cleanup(func() { unregisterPolicy(t, cgroupID) })
 	dev, ino, err := identity.StatDevIno(approvedBinary)
 	if err != nil {
 		t.Fatalf("stat approved binary %q: %v", approvedBinary, err)
 	}
-	if err := enforcer.RegisterPolicy(cgroupID, dev, ino, tokenPath, [32]byte{}); err != nil {
+	tokenDev, tokenIno, err := identity.StatDevIno(tokenPath)
+	if err != nil {
+		t.Fatalf("stat token %q: %v", tokenPath, err)
+	}
+	if err := enforcer.RegisterPolicy(cgroupID, enforcer.Policy{
+		BinaryDev: dev,
+		BinaryIno: ino,
+		TokenDev:  tokenDev,
+		TokenIno:  tokenIno,
+		TokenPath: tokenPath,
+	}); err != nil {
 		t.Fatalf("RegisterPolicy: %v", err)
 	}
 }

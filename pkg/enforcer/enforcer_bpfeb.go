@@ -18,6 +18,9 @@ type enforcerPolicyValue struct {
 	Dev       uint32
 	_         [4]byte
 	Ino       uint64
+	TokenDev  uint32
+	_         [4]byte
+	TokenIno  uint64
 	TokenPath [256]int8
 	Sha256    [32]uint8
 }

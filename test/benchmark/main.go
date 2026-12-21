@@ -117,6 +117,11 @@ func run(reps, n, warmup int, out string) error {
 	if err != nil {
 		return err
 	}
+	tokenDev, tokenIno, err := identity.StatDevIno(resolvedPath)
+	if err != nil {
+		return err
+	}
+	policy := enforcer.Policy{BinaryDev: dev, BinaryIno: ino, TokenDev: tokenDev, TokenIno: tokenIno, TokenPath: resolvedPath}
 
 	samples := map[string][]int64{}
 	repMeans := map[string][]float64{}
@@ -148,7 +153,7 @@ func run(reps, n, warmup int, out string) error {
 			for range e.Events() { // drain, as `kubeattest run` would
 			}
 		}()
-		if err := enforcer.RegisterPolicy(cgroupID, dev, ino, resolvedPath, [32]byte{}); err != nil {
+		if err := enforcer.RegisterPolicy(cgroupID, policy); err != nil {
 			return err
 		}
 		for _, c := range []struct {

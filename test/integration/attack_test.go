@@ -130,7 +130,7 @@ func TestAttackCases(t *testing.T) {
 		{
 			name:     "symlink to the token",
 			expected: expectDeny,
-			why:      "bpf_d_path reports the symlink's resolved target, which is the registered path",
+			why:      "open() follows the symlink to the token's own inode, which policy matches",
 			setup: func(t *testing.T, env attackEnv) attack {
 				tokenPath, content := writeTokenFixture(t)
 				registerFixturePolicy(t, env.cgroupID, env.approved, tokenPath)
@@ -143,8 +143,8 @@ func TestAttackCases(t *testing.T) {
 		},
 		{
 			name:     "hardlink to the token",
-			expected: expectKnownGap,
-			why:      "a hardlink is a second name for the same inode; bpf_d_path reports that name, so the path comparison misses",
+			expected: expectDeny,
+			why:      "a hardlink is a second name for the same inode; file_open matches the token by (dev, inode), so the alias is denied (was a KNOWN GAP under path matching)",
 			setup: func(t *testing.T, env attackEnv) attack {
 				tokenPath, content := writeTokenFixture(t)
 				// Same parent filesystem as the token (both under the
@@ -160,7 +160,7 @@ func TestAttackCases(t *testing.T) {
 		{
 			name:     "token opened via /proc/<pid>/root",
 			expected: expectDeny,
-			why:      "the magic link resolves to the same dentry; bpf_d_path reports the registered path",
+			why:      "the magic link resolves to the same file, so the same inode is matched",
 			setup: func(t *testing.T, env attackEnv) attack {
 				tokenPath, content := writeTokenFixture(t)
 				registerFixturePolicy(t, env.cgroupID, env.approved, tokenPath)
@@ -171,7 +171,7 @@ func TestAttackCases(t *testing.T) {
 		{
 			name:     "token read after kubelet-style rotation",
 			expected: expectKnownGap,
-			why:      "register resolves ..data once; after ..data is swapped to a new timestamped dir the registered path matches nothing",
+			why:      "rotation writes the new token as a new file (new inode); the policy still names the old one, so nothing matches",
 			setup: func(t *testing.T, env attackEnv) attack {
 				saDir, stablePath := writeAtomicWriterToken(t, "..2026_01_01_00_00_00.000000001", "token-before-rotation\n")
 
