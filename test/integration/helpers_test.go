@@ -15,11 +15,14 @@
 package integration
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/cilium/ebpf"
 
 	"github.com/hikapods/kubeattest/pkg/enforcer"
 	"github.com/hikapods/kubeattest/pkg/identity"
@@ -81,18 +84,75 @@ func mustOwnCgroupID(t *testing.T) uint64 {
 	return id
 }
 
-// registerFixturePolicy stats approvedBinary for its (dev, ino) identity and
-// writes a policy_map entry naming it the only binary allowed to open
-// tokenPath within the test process's own cgroup.
+// registerFixturePolicy stats approvedBinary and tokenPath for their (dev,
+// ino) identities and writes a policy_map entry naming approvedBinary the
+// only binary allowed to open that token file within the test process's
+// own cgroup.
+//
+// The entry is removed when t finishes. That matters for correctness, not
+// just tidiness: the kernel matches the token by inode, and the fixture
+// token is deleted with t's TempDir. On ext4 (/tmp in the dev VM) a freed
+// inode number is reused almost immediately, so a leftover entry made the
+// next test's unrelated files -- its own token fixture, even `go build`'s
+// temp files -- unopenable by this (unapproved) test process. Observed for
+// real when token matching switched from path to inode. t.Cleanup runs
+// LIFO, and t.TempDir's cleanup was registered before this one, so the
+// policy is removed before the token file is.
 func registerFixturePolicy(t *testing.T, cgroupID uint64, approvedBinary, tokenPath string) {
 	t.Helper()
+	t.Cleanup(func() { unregisterPolicy(t, cgroupID) })
 	dev, ino, err := identity.StatDevIno(approvedBinary)
 	if err != nil {
 		t.Fatalf("stat approved binary %q: %v", approvedBinary, err)
 	}
-	if err := enforcer.RegisterPolicy(cgroupID, dev, ino, tokenPath, [32]byte{}); err != nil {
+	tokenDev, tokenIno, err := identity.StatDevIno(tokenPath)
+	if err != nil {
+		t.Fatalf("stat token %q: %v", tokenPath, err)
+	}
+	if err := enforcer.RegisterPolicy(cgroupID, enforcer.Policy{
+		BinaryDev: dev,
+		BinaryIno: ino,
+		TokenDev:  tokenDev,
+		TokenIno:  tokenIno,
+		TokenPath: tokenPath,
+	}); err != nil {
 		t.Fatalf("RegisterPolicy: %v", err)
 	}
+}
+
+// unregisterPolicy removes cgroupID's policy_map entry, so a test that
+// registers policy for its own cgroup doesn't leave it behind in the pinned
+// map for whatever runs in that cgroup next.
+func unregisterPolicy(t *testing.T, cgroupID uint64) {
+	t.Helper()
+	m, err := ebpf.LoadPinnedMap(filepath.Join(enforcer.PinDir, "policy_map"), nil)
+	if err != nil {
+		t.Errorf("open pinned policy_map: %v", err)
+		return
+	}
+	defer m.Close()
+	if err := m.Delete(cgroupID); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		t.Errorf("delete policy_map[%d]: %v", cgroupID, err)
+	}
+}
+
+// hasPolicy reports whether policy_map currently has an entry for cgroupID.
+func hasPolicy(t *testing.T, cgroupID uint64) bool {
+	t.Helper()
+	m, err := ebpf.LoadPinnedMap(filepath.Join(enforcer.PinDir, "policy_map"), nil)
+	if err != nil {
+		t.Fatalf("open pinned policy_map: %v", err)
+	}
+	defer m.Close()
+	var v enforcer.PolicyValue
+	err = m.Lookup(cgroupID, &v)
+	if errors.Is(err, ebpf.ErrKeyNotExist) {
+		return false
+	}
+	if err != nil {
+		t.Fatalf("lookup policy_map[%d]: %v", cgroupID, err)
+	}
+	return true
 }
 
 // pidTgid computes the pid_tgid value bpf_get_current_pid_tgid() returns

@@ -1,6 +1,7 @@
 package enforcer
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -51,6 +52,14 @@ func LoadAndAttach() (*Enforcer, error) {
 	e := &Enforcer{}
 
 	if err := loadEnforcerObjects(&e.objs, mapOptions()); err != nil {
+		if errors.Is(err, ebpf.ErrMapIncompatible) {
+			// A policy_map pinned by an older build with a different
+			// struct policy_value layout. Its entries can't be reused, and
+			// silently replacing a pin another process may hold is not
+			// this function's call to make.
+			return nil, fmt.Errorf("load BPF objects: the pinned %s was created by a build with a different policy layout; remove it (sudo rm %s) and re-register policy: %w",
+				filepath.Join(PinDir, "policy_map"), filepath.Join(PinDir, "policy_map"), err)
+		}
 		return nil, fmt.Errorf("load BPF objects: %w", err)
 	}
 
@@ -81,18 +90,18 @@ func LoadAndAttach() (*Enforcer, error) {
 	return e, nil
 }
 
-// RegisterPolicy writes one policy_map entry: the binary identified by
-// (dev, ino) is the only one allowed, within cgroupID, to open tokenPath.
-// sha256 is recorded for audit/reporting only (see policy.go's comment on
-// why eBPF can't verify it in-kernel).
+// RegisterPolicy writes cgroupID's policy_map entry: within that cgroup,
+// only the binary identified by p.BinaryDev/p.BinaryIno may open the token
+// file identified by p.TokenDev/p.TokenIno. p.TokenPath and p.SHA256 are
+// recorded for audit/reporting only (see policy.go).
 //
 // This opens the map pinned by an already-running LoadAndAttach (i.e.
 // `kubeattest run` must already be up) rather than loading its own copy of
 // the BPF objects -- it has no need to load programs or attach hooks just
 // to write one map entry, and loading a second, unpinned copy of the map
 // would silently write policy the real, already-attached hooks never see.
-func RegisterPolicy(cgroupID uint64, dev uint32, ino uint64, tokenPath string, sha256 [32]byte) error {
-	v, err := BuildPolicyValue(dev, ino, tokenPath, sha256)
+func RegisterPolicy(cgroupID uint64, p Policy) error {
+	v, err := BuildPolicyValue(p)
 	if err != nil {
 		return fmt.Errorf("build policy value: %w", err)
 	}

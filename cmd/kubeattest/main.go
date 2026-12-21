@@ -107,24 +107,40 @@ func runRegister(args []string) error {
 	// Resolve the token path's symlink chain as pid's own mount namespace
 	// sees it, not the literal path a caller passed. Kubernetes mounts a
 	// projected service-account token through an "atomic writer" symlink
-	// farm (token -> ..data/token -> ..<timestamp>/token): bpf_d_path() at
-	// file_open time reports the fully-resolved real path through the
-	// timestamped directory, never this stable name -- registering the
-	// literal path here would silently never match anything, which fails
-	// open for every access to the token. See identity.ResolveContainerPath's
-	// doc comment for how this was actually found (against a real k3s
-	// cluster, not assumed).
+	// farm (token -> ..data/token -> ..<timestamp>/token). The kernel now
+	// matches the token by inode (stat'd below), so this resolved path is
+	// what gets stat'd and recorded for audit, not what gets compared --
+	// but it has to be the real file inside the container, which a naive
+	// walk through /proc/<pid>/root gets wrong. See
+	// identity.ResolveContainerPath's doc comment.
 	resolvedTokenPath, err := identity.ResolveContainerPath(*pid, *tokenPath)
 	if err != nil {
 		return err
 	}
 
-	if err := enforcer.RegisterPolicy(cgroupID, dev, ino, resolvedTokenPath, sum); err != nil {
+	// The kernel matches the token by (dev, inode), so stat it as pid's own
+	// mount namespace sees it. A single stat() through /proc/<pid>/root is
+	// safe here (the kernel enters the task's root itself; see
+	// identity.ResolveContainerPath's comment), and resolvedTokenPath has no
+	// symlinks left in it anyway.
+	tokenDev, tokenIno, err := identity.StatDevIno(fmt.Sprintf("/proc/%d/root%s", *pid, resolvedTokenPath))
+	if err != nil {
+		return fmt.Errorf("stat token inside pid %d's mount namespace: %w", *pid, err)
+	}
+
+	if err := enforcer.RegisterPolicy(cgroupID, enforcer.Policy{
+		BinaryDev: dev,
+		BinaryIno: ino,
+		TokenDev:  tokenDev,
+		TokenIno:  tokenIno,
+		TokenPath: resolvedTokenPath,
+		SHA256:    sum,
+	}); err != nil {
 		return err
 	}
 
-	fmt.Printf("registered policy: cgroup %d may open %q (resolved from %q) only via %s (dev=%d ino=%d sha256=%x)\n",
-		cgroupID, resolvedTokenPath, *tokenPath, *binaryPath, dev, ino, sum)
+	fmt.Printf("registered policy: cgroup %d may open %q (resolved from %q; token dev=%d ino=%d) only via %s (dev=%d ino=%d sha256=%x)\n",
+		cgroupID, resolvedTokenPath, *tokenPath, tokenDev, tokenIno, *binaryPath, dev, ino, sum)
 	return nil
 }
 

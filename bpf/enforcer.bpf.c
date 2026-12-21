@@ -55,35 +55,6 @@ struct {
 	__uint(max_entries, 1 << 16);
 } events SEC(".maps");
 
-// paths_equal compares two NUL-terminated strings up to TOKEN_PATH_MAX bytes,
-// stopping at the first mismatch or the first byte where both reach NUL
-// together. It deliberately never looks past that shared NUL -- a prior
-// version of this file instead memset() the comparison buffer and compared
-// the full fixed-size region with memcmp, which failed in practice:
-// bpf_d_path() only writes the resolved path plus its NUL, and clang's -O2
-// optimizer eliminated the memset as a provably-redundant "dead store"
-// before a call it couldn't see fully overwrites the buffer, leaving
-// leftover bytes from whichever path an *earlier* file_open call on the
-// same stack slot had resolved. Confirmed via bpf_printk against the real
-// verifier/runtime, not assumed: path_buf[250..255] showed literal
-// "CTYPE\0" garbage from a previous /usr/lib/locale/.../LC_CTYPE open.
-// #pragma unroll keeps this verifier-legal (BPF has no general loop
-// support); TOKEN_PATH_MAX iterations is comfortably inside this kernel's
-// one-million-instruction verifier limit.
-static __always_inline int paths_equal(const char *a, const char *b)
-{
-	int i;
-
-#pragma unroll
-	for (i = 0; i < TOKEN_PATH_MAX; i++) {
-		if (a[i] != b[i])
-			return 0;
-		if (a[i] == '\0')
-			return 1; // both terminated here with everything before it equal
-	}
-	return 1; // no mismatch found in TOKEN_PATH_MAX bytes; treat as equal
-}
-
 // path must be NULL (no path to record -- the exec hook's events) or a
 // pointer to a buffer of exactly TOKEN_PATH_MAX bytes (the file-open hook's
 // events, which always pass path_buf). A variable-length memcpy isn't
@@ -155,69 +126,62 @@ int BPF_PROG(check_exec, struct linux_binprm *bprm, int ret)
 	return 0;
 }
 
-// check_file_open denies open() on the policy's token_path unless the calling
-// task was tagged "approved" by check_exec. A cgroup with no policy, or an
-// open() on any path other than the registered token_path, is untouched.
+// check_file_open denies open() of the policy's token file unless the
+// calling task was tagged "approved" by check_exec. A cgroup with no policy,
+// or an open() of any other file, is untouched.
+//
+// The token is identified by (dev, inode), not by path. A previous version
+// compared bpf_d_path()'s resolved path against a registered path string,
+// which (1) let a hardlink -- a different name for the same inode -- read
+// the token, confirmed by test/integration/attack_test.go against this
+// kernel, and (2) ran a d_path walk plus a 256-byte comparison on every
+// open() in a registered cgroup. Comparing the inode closes (1) and turns
+// (2) into two field reads.
+//
+// What inode matching does NOT fix: kubelet token rotation writes the new
+// token into a new file (new inode), so a policy registered before rotation
+// stops matching, exactly as the path-based version did. See docs/ROADMAP.md.
 SEC("lsm/file_open")
 int BPF_PROG(check_file_open, struct file *file)
 {
 	__u64 cgroup_id;
 	__u64 pid_tgid;
 	struct policy_value *policy;
-	struct path *f_path;
+	struct inode *inode;
 	char path_buf[TOKEN_PATH_MAX];
-	long path_len;
 	__u8 *approved;
+	__u32 dev;
+	__u64 ino;
 
 	cgroup_id = bpf_get_current_cgroup_id();
 	policy = bpf_map_lookup_elem(&policy_map, &cgroup_id);
 	if (!policy)
 		return 0; // unregistered cgroup: fail-open
 
-	// Take the address of the embedded f_path directly off the trusted
-	// `file` context pointer. bpf_d_path requires its argument to retain
-	// that "trusted pointer into a live kernel object" provenance; a
-	// BPF_CORE_READ into a stack-local struct copy (the first version of
-	// this code did that) loses it and the verifier rejects the call
-	// ("R1 type=fp expected=ptr_, trusted_ptr_, rcu_ptr_") -- confirmed
-	// against the real verifier on this kernel, not assumed.
-	f_path = &file->f_path;
-
-	// bpf_d_path, not the newer bpf_path_d_path kfunc: this kernel
-	// (Ubuntu 6.8.0-147-generic) does not export bpf_path_d_path at all
-	// (confirmed absent from /proc/kallsyms) -- bpf_d_path is the only
-	// path-resolution helper actually available on this target.
-	path_len = bpf_d_path(f_path, path_buf, sizeof(path_buf));
-	if (path_len <= 0)
-		return 0; // couldn't resolve a path; nothing to compare against
-
-	// bpf_strncmp requires its second string argument to live in a
-	// read-only map (it's built for comparing against compile-time
-	// constants); policy->token_path is a runtime HASH map value, so
-	// bpf_strncmp rejects it at verification time ("R3 does not point to
-	// a readonly map" -- confirmed against the real verifier). paths_equal
-	// (above) is this project's own NUL-stopping comparison instead.
-	//
-	// path_buf here is the fully-resolved real path bpf_d_path() reports --
-	// for a Kubernetes projected service-account token, that's never the
-	// stable manifest-level path (token -> ..data/token -> ..<timestamp>/
-	// token is kubelet's "atomic writer" symlink farm). policy->token_path
-	// must already be that same fully-resolved path, or this comparison
-	// silently never matches anything -- see
-	// pkg/identity/resolve.go:ResolveContainerPath, which exists
-	// specifically because registering the literal manifest path failed
-	// open for every access, confirmed against a real k3s cluster.
-	if (!paths_equal(path_buf, policy->token_path))
-		return 0; // not the token path this policy protects
+	// Same kernel-internal dev_t encoding as check_exec's binary check;
+	// policy->token_dev is converted to it at register time.
+	inode = BPF_CORE_READ(file, f_inode);
+	ino = BPF_CORE_READ(inode, i_ino);
+	dev = BPF_CORE_READ(inode, i_sb, s_dev);
+	if (ino != policy->token_ino || dev != policy->token_dev)
+		return 0; // not the token file this policy protects
 
 	pid_tgid = bpf_get_current_pid_tgid();
 	approved = bpf_map_lookup_elem(&proc_approved_map, &pid_tgid);
 
 	if (approved && *approved) {
-		emit_event(cgroup_id, pid_tgid, HOOK_FILE_OPEN, DECISION_ALLOW, path_buf);
+		emit_event(cgroup_id, pid_tgid, HOOK_FILE_OPEN, DECISION_ALLOW, policy->token_path);
 		return 0;
 	}
 
-	emit_event(cgroup_id, pid_tgid, HOOK_FILE_OPEN, DECISION_DENY, path_buf);
+	// Deny path only: record the name the caller actually used, so an alias
+	// (hardlink, symlink target, /proc/<pid>/root/...) is visible in the
+	// audit log. bpf_d_path needs the trusted `file` context pointer's own
+	// embedded f_path (a stack copy loses that provenance and the verifier
+	// rejects it). If it fails, fall back to the registered path.
+	if (bpf_d_path(&file->f_path, path_buf, sizeof(path_buf)) > 0)
+		emit_event(cgroup_id, pid_tgid, HOOK_FILE_OPEN, DECISION_DENY, path_buf);
+	else
+		emit_event(cgroup_id, pid_tgid, HOOK_FILE_OPEN, DECISION_DENY, policy->token_path);
 	return -EPERM;
 }

@@ -30,15 +30,32 @@ const (
 	DecisionDeny  uint8 = 1
 )
 
+// Policy is one cgroup's rule: only the binary at (BinaryDev, BinaryIno)
+// may open the token file at (TokenDev, TokenIno). Both dev values must be
+// in the kernel's internal dev_t encoding -- identity.StatDevIno returns
+// exactly that. TokenPath and SHA256 are recorded for audit/reporting only;
+// the kernel never compares them.
+type Policy struct {
+	BinaryDev uint32
+	BinaryIno uint64
+	TokenDev  uint32
+	TokenIno  uint64
+	TokenPath string
+	SHA256    [32]byte
+}
+
 // PolicyValue mirrors bpf/common.h's struct policy_value byte-for-byte,
-// including the 4-byte pad the C compiler inserts between Dev and Ino to
-// align the following u64 -- Go does not infer C struct padding from field
-// order, so it must be declared explicitly. policy_test.go asserts this stays
-// in sync with the C struct's actual size and field offsets.
+// including the 4-byte pads the C compiler inserts after each u32 dev field
+// to align the following u64 -- Go does not infer C struct padding from
+// field order, so it must be declared explicitly. policy_test.go asserts
+// this stays in sync with the C struct's actual size.
 type PolicyValue struct {
 	Dev       uint32
 	_         [4]byte // alignment padding before Ino, matching the C struct
 	Ino       uint64
+	TokenDev  uint32
+	_         [4]byte // alignment padding before TokenIno, matching the C struct
+	TokenIno  uint64
 	TokenPath [TokenPathMax]byte
 	SHA256    [32]byte
 }
@@ -61,16 +78,19 @@ type AuditEvent struct {
 var byteOrder = binary.LittleEndian
 
 // BuildPolicyValue constructs a PolicyValue ready to write into policy_map.
-// tokenPath must fit, including its trailing NUL, within TokenPathMax bytes.
-func BuildPolicyValue(dev uint32, ino uint64, tokenPath string, sha256 [32]byte) (PolicyValue, error) {
+// p.TokenPath must fit, including its trailing NUL, within TokenPathMax
+// bytes.
+func BuildPolicyValue(p Policy) (PolicyValue, error) {
 	var v PolicyValue
-	if len(tokenPath)+1 > TokenPathMax {
-		return v, fmt.Errorf("token path %q is %d bytes, exceeds the %d-byte limit (including the trailing NUL)", tokenPath, len(tokenPath), TokenPathMax-1)
+	if len(p.TokenPath)+1 > TokenPathMax {
+		return v, fmt.Errorf("token path %q is %d bytes, exceeds the %d-byte limit (including the trailing NUL)", p.TokenPath, len(p.TokenPath), TokenPathMax-1)
 	}
-	v.Dev = dev
-	v.Ino = ino
-	copy(v.TokenPath[:], tokenPath)
-	v.SHA256 = sha256
+	v.Dev = p.BinaryDev
+	v.Ino = p.BinaryIno
+	v.TokenDev = p.TokenDev
+	v.TokenIno = p.TokenIno
+	copy(v.TokenPath[:], p.TokenPath)
+	v.SHA256 = p.SHA256
 	return v, nil
 }
 

@@ -13,7 +13,7 @@ import (
 // that's supposed to catch it -- not a live comparison against the C compiler,
 // which would need the whole BPF toolchain, but a guard against silent drift.
 const (
-	wantPolicyValueSize = 4 + 4 + 8 + TokenPathMax + 32 // dev + pad + ino + token_path + sha256
+	wantPolicyValueSize = 4 + 4 + 8 + 4 + 4 + 8 + TokenPathMax + 32 // dev + pad + ino + token_dev + pad + token_ino + token_path + sha256
 	wantAuditEventSize  = 8 + 8 + 1 + 1 + TokenPathMax + 6
 )
 
@@ -28,7 +28,14 @@ func TestStructSizesMatchCLayout(t *testing.T) {
 
 func TestBuildPolicyValueRoundTrips(t *testing.T) {
 	sum := sha256.Sum256([]byte("approved-reader"))
-	v, err := BuildPolicyValue(42, 123456, "/var/run/secrets/kubernetes.io/serviceaccount/token", sum)
+	v, err := BuildPolicyValue(Policy{
+		BinaryDev: 42,
+		BinaryIno: 123456,
+		TokenDev:  7,
+		TokenIno:  654321,
+		TokenPath: "/var/run/secrets/kubernetes.io/serviceaccount/token",
+		SHA256:    sum,
+	})
 	if err != nil {
 		t.Fatalf("BuildPolicyValue: %v", err)
 	}
@@ -47,6 +54,17 @@ func TestBuildPolicyValueRoundTrips(t *testing.T) {
 	if v.Ino != 123456 {
 		t.Errorf("Ino = %d, want 123456", v.Ino)
 	}
+	if v.TokenDev != 7 || v.TokenIno != 654321 {
+		t.Errorf("TokenDev, TokenIno = %d, %d, want 7, 654321", v.TokenDev, v.TokenIno)
+	}
+	// The kernel reads token_dev at byte offset 16 and token_ino at 24 (after
+	// dev, 4 bytes pad, ino); check the encoding puts them there.
+	if got := byteOrder.Uint32(encoded[16:20]); got != 7 {
+		t.Errorf("encoded token_dev at offset 16 = %d, want 7", got)
+	}
+	if got := byteOrder.Uint64(encoded[24:32]); got != 654321 {
+		t.Errorf("encoded token_ino at offset 24 = %d, want 654321", got)
+	}
 	if got := v.PathString(); got != "/var/run/secrets/kubernetes.io/serviceaccount/token" {
 		t.Errorf("PathString() = %q", got)
 	}
@@ -60,7 +78,7 @@ func TestBuildPolicyValueRejectsOverlongPath(t *testing.T) {
 	for i := range overlong {
 		overlong[i] = 'a'
 	}
-	_, err := BuildPolicyValue(0, 0, string(overlong), [32]byte{})
+	_, err := BuildPolicyValue(Policy{TokenPath: string(overlong)})
 	if err == nil {
 		t.Fatal("expected an error for a path with no room left for a trailing NUL, got nil")
 	}
