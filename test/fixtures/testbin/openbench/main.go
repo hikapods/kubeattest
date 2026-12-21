@@ -24,11 +24,10 @@ import (
 	"time"
 )
 
-// Lock the main goroutine to the main OS thread. kubeattest's exec hook
-// tags approval by pid_tgid, which for the main thread is (pid<<32 | pid);
-// an open() issued from any other thread of the same process carries a
-// different pid_tgid and would not be recognized as approved. Pinning makes
-// sure every timed open comes from the thread check_exec actually tagged.
+// Lock the main goroutine to the main OS thread so every timed open comes
+// from one thread, with no goroutine migration in the measurement. (This
+// used to be required for correctness too: approval was keyed by pid_tgid,
+// so only the exec'ing thread was approved. Approval now covers all threads.)
 func init() { runtime.LockOSThread() }
 
 func main() {

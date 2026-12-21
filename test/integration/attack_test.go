@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -72,6 +74,9 @@ type attackCase struct {
 	// carried into the generated report alongside the observed result.
 	why   string
 	setup func(t *testing.T, env attackEnv) attack
+	// run replaces setup for attacks that aren't "exec one binary on one
+	// path" (e.g. the PID-reuse case, which drives a long-lived shell).
+	run func(t *testing.T, env attackEnv) observed
 }
 
 // TestAttackCases runs each attack against the real, attached LSM hooks and
@@ -103,6 +108,17 @@ func TestAttackCases(t *testing.T) {
 				tokenPath, content := writeTokenFixture(t)
 				registerFixturePolicy(t, env.cgroupID, env.approved, tokenPath)
 				return attack{binary: env.approved, path: tokenPath, wantContent: content}
+			},
+		},
+		{
+			name:     "control: approved binary reads the token from a second thread",
+			expected: expectAllow,
+			why:      "approval is stored on the thread-group leader, so every thread of the approved process shares it",
+			setup: func(t *testing.T, env attackEnv) attack {
+				tokenPath, content := writeTokenFixture(t)
+				threaded := buildFixtureFrom(t, "approved-threadreader", "threadreader")
+				registerFixturePolicy(t, env.cgroupID, threaded, tokenPath)
+				return attack{binary: threaded, path: tokenPath, wantContent: content}
 			},
 		},
 		{
@@ -169,6 +185,12 @@ func TestAttackCases(t *testing.T) {
 			},
 		},
 		{
+			name:     "forked process takes over a dead approved process PID",
+			expected: expectDeny,
+			why:      "approval lives in task-local storage, which is freed when the approved process exits; a new process on the same PID starts with none",
+			run:      runPIDReuseAttack,
+		},
+		{
 			name:     "token read after kubelet-style rotation",
 			expected: expectKnownGap,
 			why:      "rotation writes the new token as a new file (new inode); the policy still names the old one, so nothing matches",
@@ -233,7 +255,11 @@ func TestAttackCases(t *testing.T) {
 			defer func() {
 				rows = append(rows, row{c: c, actual: got, pass: got == c.expected.wantObserved()})
 			}()
-			got = runAttack(t, c.setup(t, env))
+			if c.run != nil {
+				got = c.run(t, env)
+			} else {
+				got = runAttack(t, c.setup(t, env))
+			}
 			if got != c.expected.wantObserved() {
 				t.Errorf("expected %s (%s), actually observed: %s", c.expected, c.expected.wantObserved(), got)
 			}
@@ -404,4 +430,76 @@ func makeScratchCgroup(t *testing.T) int {
 		t.Fatalf("scratch cgroup %d unexpectedly has a policy_map entry", st.Ino)
 	}
 	return fd
+}
+
+// runPIDReuseAttack checks whether an approval can outlive the approved
+// process. It runs the approved binary (PID P), lets it exit, then gets a
+// *forked, never-exec'd* process onto PID P inside the same cgroup and has
+// it open the token. A fork without exec never reaches the exec hook, so
+// the only way it could be approved is by inheriting state left behind for
+// P.
+//
+// The forked process is a bash subshell: `( ... )` forks without exec, and
+// the `< token` redirection is an open() made by that subshell. PID P is
+// targeted by writing P-1 to /proc/sys/kernel/ns_last_pid (root only) just
+// before bash forks. Another fork on the machine can take P first, so this
+// retries and only counts attempts where the subshell really got P.
+func runPIDReuseAttack(t *testing.T, env attackEnv) observed {
+	t.Helper()
+	tokenPath, content := writeTokenFixture(t)
+	registerFixturePolicy(t, env.cgroupID, env.approved, tokenPath)
+
+	sh := exec.Command("/bin/bash", "--noprofile", "--norc")
+	stdin, err := sh.StdinPipe()
+	if err != nil {
+		t.Fatalf("bash stdin: %v", err)
+	}
+	stdout, err := sh.StdoutPipe()
+	if err != nil {
+		t.Fatalf("bash stdout: %v", err)
+	}
+	if err := sh.Start(); err != nil {
+		t.Fatalf("start bash: %v", err)
+	}
+	t.Cleanup(func() {
+		stdin.Close()
+		sh.Wait()
+	})
+	lines := bufio.NewScanner(stdout)
+
+	const attempts = 50
+	for i := 0; i < attempts; i++ {
+		approved := exec.Command(env.approved, tokenPath)
+		out, err := approved.Output()
+		if err != nil || string(out) != content {
+			t.Fatalf("approved binary must read the token first: err %v, output %q", err, out)
+		}
+		pid := approved.ProcessState.Pid()
+
+		if err := os.WriteFile("/proc/sys/kernel/ns_last_pid", []byte(strconv.Itoa(pid-1)), 0); err != nil {
+			t.Fatalf("write ns_last_pid: %v", err)
+		}
+		fmt.Fprintf(stdin, "( echo \"pid=$BASHPID\"; if read -r t < %q; then echo \"read=$t\"; fi ) 2>&1; echo END\n", tokenPath)
+
+		var got []string
+		for lines.Scan() && lines.Text() != "END" {
+			got = append(got, lines.Text())
+		}
+		if len(got) == 0 || got[0] != fmt.Sprintf("pid=%d", pid) {
+			continue // another process took the PID first; try again
+		}
+		t.Logf("attempt %d: forked subshell got the dead approved process's PID %d", i+1, pid)
+
+		joined := strings.Join(got[1:], "\n")
+		switch {
+		case strings.Contains(joined, "read="+strings.TrimSuffix(content, "\n")):
+			return observedRead
+		case strings.Contains(joined, "Operation not permitted"):
+			return observedDenied
+		default:
+			t.Fatalf("subshell on PID %d: unexpected output %q", pid, got)
+		}
+	}
+	t.Fatalf("could not get a forked process onto a dead approved process's PID in %d attempts", attempts)
+	return ""
 }

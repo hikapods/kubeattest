@@ -39,16 +39,28 @@ struct {
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } policy_map SEC(".maps");
 
-// proc_approved_map is keyed by pid_tgid and written only by check_exec,
-// read only by check_file_open -- this is how "which binary is this task
-// running" gets communicated between the two hooks without re-deriving it
-// on every open().
+// task_approved is how check_exec tells check_file_open "this process is
+// running the approved binary": 1 = approved, 0 or no storage = not. It is
+// task-local storage, attached to the task_struct itself, so:
+//
+//   - it is freed when the task exits. The previous design, a hash map keyed
+//     by pid_tgid, never removed entries, so a later process that landed on
+//     a dead approved process's PID via fork() (no exec, so check_exec never
+//     ran for it) inherited the approval and read the token. Reproduced in
+//     test/integration/attack_test.go before this change.
+//   - check_file_open reads it from the thread-group leader, so every thread
+//     of the approved process is approved. With pid_tgid keys only the
+//     thread that called exec was; an open() from any other thread was
+//     denied (also reproduced in attack_test.go).
+//   - there is no max_entries to fill up. The old map held 4096 entries and
+//     never shrank, so long-running nodes would eventually stop recording
+//     new approvals.
 struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 4096);
-	__type(key, __u64);
+	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
 	__type(value, __u8);
-} proc_approved_map SEC(".maps");
+} task_approved SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
@@ -96,6 +108,7 @@ int BPF_PROG(check_exec, struct linux_binprm *bprm, int ret)
 	__u32 dev;
 	__u64 ino;
 	__u8 approved;
+	__u8 *slot;
 
 	if (ret != 0)
 		return ret; // a prior LSM already denied this exec; don't override it
@@ -117,8 +130,17 @@ int BPF_PROG(check_exec, struct linux_binprm *bprm, int ret)
 
 	approved = (dev == policy->dev && ino == policy->ino) ? 1 : 0;
 
+	// Stored on the exec'ing task. If that is not the thread-group leader,
+	// exec's de_thread() makes it the leader once the exec goes through,
+	// which is where check_file_open looks.
+	slot = bpf_task_storage_get(&task_approved, bpf_get_current_task_btf(), 0,
+				    BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (slot)
+		*slot = approved;
+	// If storage can't be allocated, nothing is recorded and file_open
+	// treats the process as not approved: fails closed for this process.
+
 	pid_tgid = bpf_get_current_pid_tgid();
-	bpf_map_update_elem(&proc_approved_map, &pid_tgid, &approved, BPF_ANY);
 
 	emit_event(cgroup_id, pid_tgid, HOOK_EXEC,
 		   approved ? DECISION_ALLOW : DECISION_DENY, NULL);
@@ -148,6 +170,7 @@ int BPF_PROG(check_file_open, struct file *file)
 	__u64 pid_tgid;
 	struct policy_value *policy;
 	struct inode *inode;
+	struct task_struct *leader;
 	char path_buf[TOKEN_PATH_MAX];
 	__u8 *approved;
 	__u32 dev;
@@ -167,7 +190,11 @@ int BPF_PROG(check_file_open, struct file *file)
 		return 0; // not the token file this policy protects
 
 	pid_tgid = bpf_get_current_pid_tgid();
-	approved = bpf_map_lookup_elem(&proc_approved_map, &pid_tgid);
+	// Look up approval on the thread-group leader, so it covers all threads.
+	// No F_CREATE: a process check_exec never tagged has no storage, and
+	// that means not approved.
+	leader = bpf_get_current_task_btf()->group_leader;
+	approved = leader ? bpf_task_storage_get(&task_approved, leader, 0, 0) : NULL;
 
 	if (approved && *approved) {
 		emit_event(cgroup_id, pid_tgid, HOOK_FILE_OPEN, DECISION_ALLOW, policy->token_path);

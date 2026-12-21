@@ -49,8 +49,14 @@ func requireRoot(t *testing.T) {
 // point, not an oversight.
 func buildFixture(t *testing.T, name string) string {
 	t.Helper()
+	return buildFixtureFrom(t, name, "reader")
+}
+
+// buildFixtureFrom is buildFixture for any program under test/fixtures/testbin.
+func buildFixtureFrom(t *testing.T, name, program string) string {
+	t.Helper()
 	out := filepath.Join(t.TempDir(), name)
-	cmd := exec.Command("go", "build", "-o", out, "../fixtures/testbin/reader")
+	cmd := exec.Command("go", "build", "-o", out, "../fixtures/testbin/"+program)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build fixture %q: %v\n%s", name, err, output)
 	}

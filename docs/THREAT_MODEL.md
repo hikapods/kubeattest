@@ -48,7 +48,7 @@ trying to read its credential.
 
 The table below is the output of `TestAttackCases` (`test/integration/attack_test.go`),
 run against the real attached LSM hooks on the Lima dev VM (kernel 6.8.0-147-generic,
-aarch64) on 2026-12-20. It is pasted unedited. To regenerate it:
+aarch64) on 2026-12-21. It is pasted unedited. To regenerate it:
 `sudo env "PATH=$PATH" KUBEATTEST_ATTACK_REPORT=/tmp/attack-report.md go test -tags integration -run TestAttackCases ./test/integration/`.
 A case's "Expected" is asserted, not just reported. If a KNOWN GAP is ever closed, or a
 DENY starts letting the read through, the test fails until this table is updated.
@@ -56,33 +56,47 @@ DENY starts letting the read through, the test fails until this table is updated
 **KNOWN GAP means the attack succeeded: the token was read.** These are limitations,
 not blocks.
 
-`check_file_open` identifies the token by `(dev, inode)`. It used to compare
-`bpf_d_path()` against a registered path string, and under that version the hardlink
-case below was a KNOWN GAP: the hardlink read the token, in a run of this same test.
-Switching to inode matching turned it into a DENY. The other seven cases came out the
-same under both versions.
+Three rows changed because of fixes, each shown failing on the old code before
+the fix:
 
+- **Hardlink to the token** read the token while `check_file_open` compared
+  `bpf_d_path()` against a registered path string. It became DENY when the token
+  started being matched by `(dev, inode)`.
+- **Forked process takes over a dead approved process PID** read the token in 5 of
+  5 runs while approval was kept in a hash map keyed by `pid_tgid`. That map never
+  dropped entries, so a process created by `fork()` without exec, landing on a dead
+  approved process's PID, inherited its approval. It became DENY when approval
+  moved to task-local storage, which is freed with the process (5 of 5 runs).
+- **Approved binary reads the token from a second thread** was denied in 5 of 5
+  runs under the `pid_tgid` map, because only the thread that called exec was
+  approved. It is allowed now that approval is read from the thread-group leader.
+
+exit 0
 | Attack | Expected | Actual (observed in kernel) | Matches |
 |---|---|---|---|
 | control: approved binary reads the token | ALLOW | token contents read | yes |
+| control: approved binary reads the token from a second thread | ALLOW | token contents read | yes |
 | rogue binary reads the token | DENY | open() denied with EPERM | yes |
 | approved binary copied to another path | DENY | open() denied with EPERM | yes |
 | symlink to the token | DENY | open() denied with EPERM | yes |
 | hardlink to the token | DENY | open() denied with EPERM | yes |
 | token opened via /proc/<pid>/root | DENY | open() denied with EPERM | yes |
+| forked process takes over a dead approved process PID | DENY | open() denied with EPERM | yes |
 | token read after kubelet-style rotation | KNOWN GAP | token contents read | yes |
 | rogue binary in an unregistered cgroup (fail-open) | KNOWN GAP | token contents read | yes |
 
-Totals (cases whose observed result matched): DENY=5, ALLOW=1, KNOWN GAP=2, of 8 cases.
+Totals (cases whose observed result matched): DENY=6, ALLOW=2, KNOWN GAP=2, of 10 cases.
 
 Mechanism per case:
 
 - **control: approved binary reads the token** -- exec hook tags the registered (dev, inode); file_open allows it
+- **control: approved binary reads the token from a second thread** -- approval is stored on the thread-group leader, so every thread of the approved process shares it
 - **rogue binary reads the token** -- rogue binary's (dev, inode) does not match policy, so file_open returns -EPERM
 - **approved binary copied to another path** -- a byte-identical copy is a new inode; identity is (dev, inode), not content
 - **symlink to the token** -- open() follows the symlink to the token's own inode, which policy matches
 - **hardlink to the token** -- a hardlink is a second name for the same inode; file_open matches the token by (dev, inode), so the alias is denied (was a KNOWN GAP under path matching)
 - **token opened via /proc/<pid>/root** -- the magic link resolves to the same file, so the same inode is matched
+- **forked process takes over a dead approved process PID** -- approval lives in task-local storage, which is freed when the approved process exits; a new process on the same PID starts with none
 - **token read after kubelet-style rotation** -- rotation writes the new token as a new file (new inode); the policy still names the old one, so nothing matches
 - **rogue binary in an unregistered cgroup (fail-open)** -- policy_map has no entry for the caller's cgroup, so both hooks return 0 (v1 fail-open default)
 
@@ -96,6 +110,10 @@ Mechanism per case:
   node) is the unregistered-cgroup case, which fails open.
 - **Rotation:** simulated with the same `..data` rename sequence kubelet's atomic writer
   uses, not with a real kubelet rotation.
+- **PID reuse:** the forked process is steered onto the dead PID by writing
+  `/proc/sys/kernel/ns_last_pid` as root. An attacker in a pod can't do that, but they
+  can keep forking until PIDs wrap around to the same number. The test shows what
+  happens once the PID matches, not how long wraparound takes.
 
 ### Inode matching: a stale policy can attach to a reused inode (observed)
 
@@ -125,13 +143,17 @@ treated as approved. Untested.
 - **Attacker runs the approved binary itself.** Identity is "which binary is running",
   not "who invoked it". A rogue process that can exec the approved binary with
   arguments of its choosing gets that binary's access. By design this would be allowed.
-- **Stale `proc_approved_map` entries.** Entries are keyed by `pid_tgid` and are never
-  removed when a process exits. If a new process inherits a recycled PID by `fork()`
-  without exec'ing, it could inherit the old approval. Untested.
-- **Multithreaded approved binaries.** Approval is recorded for the exec'ing thread's
-  `pid_tgid` only. An `open()` from any other thread of the approved process would be
-  denied (a false deny, not a bypass). The benchmark's worker pins itself to its main
-  thread for this reason.
+- **Exec that fails after the exec hook ran.** `check_exec` runs at
+  `bprm_check_security`, before exec is committed. If an exec of the approved binary
+  fails after that point but before the point of no return, the process keeps
+  running its old program with the approval already recorded. Whether an attacker
+  can force such a failure for a given binary hasn't been tested. Recording approval
+  in a hook that runs after the point of no return (`bprm_committing_creds`) would
+  close this.
+- **Fork without exec from the approved process.** A child forked by the approved
+  binary that doesn't exec has no approval and is denied. That is the intended
+  result, but it would break an approved program that opens the token from a
+  forked worker.
 
 ## Known v1 limitation: fail-open by default
 
