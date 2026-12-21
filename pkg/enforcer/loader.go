@@ -127,6 +127,20 @@ func RegisterPolicy(cgroupID uint64, p Policy) error {
 	return nil
 }
 
+// UnregisterPolicy removes cgroupID's policy_map entry, if there is one.
+// Like RegisterPolicy, it needs `kubeattest run` to have pinned the map.
+func UnregisterPolicy(cgroupID uint64) error {
+	m, err := ebpf.LoadPinnedMap(filepath.Join(PinDir, "policy_map"), nil)
+	if err != nil {
+		return fmt.Errorf("open pinned policy_map at %s (is `kubeattest run` already running?): %w", PinDir, err)
+	}
+	defer m.Close()
+	if err := m.Delete(cgroupID); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return fmt.Errorf("delete policy_map[%d]: %w", cgroupID, err)
+	}
+	return nil
+}
+
 // Events returns a channel of decoded audit events, one per record read
 // from the ring buffer. The channel is closed when the Enforcer is closed
 // or the underlying reader hits an unrecoverable error; callers should

@@ -4,7 +4,7 @@
 # run inside the Lima dev VM; `build` and `test` work on any machine, including the
 # macOS host these targets are usually invoked from.
 
-.PHONY: generate build test test-integration vmlinux-header demo bench
+.PHONY: generate build test test-integration vmlinux-header demo demo-rotation bench
 
 generate:
 	go generate ./...
@@ -25,6 +25,11 @@ vmlinux-header:
 
 demo:
 	./demo/run-demo.sh
+
+# Real kubelet token rotation, with and without `register --watch`. Takes
+# ~10 minutes (600s tokens). Same prerequisites as `demo`.
+demo-rotation:
+	./demo/run-rotation-demo.sh
 
 # open() latency on the protected token path, enforcer off vs on. Root + BPF
 # LSM required: run inside the Lima VM. Writes docs/benchmark-results.md.

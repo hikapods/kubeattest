@@ -5,17 +5,21 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/hikapods/kubeattest/pkg/enforcer"
 	"github.com/hikapods/kubeattest/pkg/identity"
 	"github.com/hikapods/kubeattest/pkg/preflight"
+	"github.com/hikapods/kubeattest/pkg/rotation"
 )
 
 func main() {
@@ -56,11 +60,15 @@ Usage:
       kubeattest's enforcer uses. Run this before anything else -- see
       docs/DEV_ENVIRONMENT.md if it fails.
 
-  kubeattest register --pid PID --binary PATH --token-path PATH
+  kubeattest register --pid PID --binary PATH --token-path PATH [--watch]
       Register policy for the cgroup a running process (--pid) belongs to:
       the binary at --binary is the only one allowed to open --token-path
       within that cgroup. Requires root. See demo/run-demo.sh for the
       ordering this depends on.
+
+      With --watch, keeps running: re-registers the token each time kubelet
+      rotates it, and removes the policy when the pod's token volume goes
+      away. Stopping it with SIGINT/SIGTERM leaves the policy in place.
 
   kubeattest run
       Load and attach the enforcer, streaming audit events (JSON lines) to
@@ -81,6 +89,7 @@ func runRegister(args []string) error {
 	pid := fs.Int("pid", 0, "PID of a process already running in the target cgroup (required)")
 	binaryPath := fs.String("binary", "", "path to the one binary allowed to open --token-path in that cgroup (required)")
 	tokenPath := fs.String("token-path", "", "path to the credential file being protected (required)")
+	watch := fs.Bool("watch", false, "keep running and re-register when kubelet rotates the token; remove the policy when the pod's token volume goes away")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -103,45 +112,83 @@ func runRegister(args []string) error {
 	if err != nil {
 		return fmt.Errorf("sha256 %s: %w", *binaryPath, err)
 	}
+	base := enforcer.Policy{BinaryDev: dev, BinaryIno: ino, SHA256: sum}
+
+	// Start watching before the first registration, so a rotation that
+	// lands in between is not missed.
+	var w *rotation.Watcher
+	if *watch {
+		if w, err = rotation.NewWatcher(*pid, *tokenPath); err != nil {
+			return err
+		}
+	}
 
 	// Resolve the token path's symlink chain as pid's own mount namespace
 	// sees it, not the literal path a caller passed. Kubernetes mounts a
 	// projected service-account token through an "atomic writer" symlink
-	// farm (token -> ..data/token -> ..<timestamp>/token). The kernel now
-	// matches the token by inode (stat'd below), so this resolved path is
-	// what gets stat'd and recorded for audit, not what gets compared --
-	// but it has to be the real file inside the container, which a naive
-	// walk through /proc/<pid>/root gets wrong. See
-	// identity.ResolveContainerPath's doc comment.
+	// farm (token -> ..data/token -> ..<timestamp>/token). The kernel
+	// matches the token by inode, so this resolved path is what gets
+	// stat'd and recorded for audit, not what gets compared -- but it has
+	// to be the real file inside the container, which a naive walk through
+	// /proc/<pid>/root gets wrong. See identity.ResolveContainerPath.
 	resolvedTokenPath, err := identity.ResolveContainerPath(*pid, *tokenPath)
 	if err != nil {
 		return err
 	}
-
-	// The kernel matches the token by (dev, inode), so stat it as pid's own
-	// mount namespace sees it. A single stat() through /proc/<pid>/root is
-	// safe here (the kernel enters the task's root itself; see
-	// identity.ResolveContainerPath's comment), and resolvedTokenPath has no
-	// symlinks left in it anyway.
-	tokenDev, tokenIno, err := identity.StatDevIno(fmt.Sprintf("/proc/%d/root%s", *pid, resolvedTokenPath))
+	tokenDev, tokenIno, err := registerToken(cgroupID, *pid, base, resolvedTokenPath)
 	if err != nil {
-		return fmt.Errorf("stat token inside pid %d's mount namespace: %w", *pid, err)
-	}
-
-	if err := enforcer.RegisterPolicy(cgroupID, enforcer.Policy{
-		BinaryDev: dev,
-		BinaryIno: ino,
-		TokenDev:  tokenDev,
-		TokenIno:  tokenIno,
-		TokenPath: resolvedTokenPath,
-		SHA256:    sum,
-	}); err != nil {
 		return err
 	}
-
 	fmt.Printf("registered policy: cgroup %d may open %q (resolved from %q; token dev=%d ino=%d) only via %s (dev=%d ino=%d sha256=%x)\n",
 		cgroupID, resolvedTokenPath, *tokenPath, tokenDev, tokenIno, *binaryPath, dev, ino, sum)
-	return nil
+
+	if w == nil {
+		return nil
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	fmt.Printf("watching %s for token rotation\n", *tokenPath)
+	err = w.Run(ctx, func(resolved string) error {
+		start := time.Now()
+		tokenDev, tokenIno, err := registerToken(cgroupID, *pid, base, resolved)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("token rotated: re-registered cgroup %d for %q (token dev=%d ino=%d) in %s\n",
+			cgroupID, resolved, tokenDev, tokenIno, time.Since(start))
+		return nil
+	})
+	if errors.Is(err, rotation.ErrWatchedDirGone) {
+		// The pod is gone. Drop its entry rather than leave a policy whose
+		// token inode the filesystem may hand to an unrelated file.
+		if err := enforcer.UnregisterPolicy(cgroupID); err != nil {
+			return err
+		}
+		fmt.Printf("token volume gone: removed policy for cgroup %d\n", cgroupID)
+		return nil
+	}
+	// On SIGINT/SIGTERM the policy is left in place: stopping the watcher
+	// should not switch enforcement off for a pod that is still running.
+	return err
+}
+
+// registerToken stats the token at resolved (a path inside pid's mount
+// namespace, symlinks already resolved) and writes cgroupID's policy with
+// base's binary identity. A single stat() through /proc/<pid>/root is safe
+// here (the kernel enters the task's root itself), and resolved has no
+// symlinks left in it.
+func registerToken(cgroupID uint64, pid int, base enforcer.Policy, resolved string) (dev uint32, ino uint64, err error) {
+	dev, ino, err = identity.StatDevIno(fmt.Sprintf("/proc/%d/root%s", pid, resolved))
+	if err != nil {
+		return 0, 0, fmt.Errorf("stat token inside pid %d's mount namespace: %w", pid, err)
+	}
+	p := base
+	p.TokenDev, p.TokenIno, p.TokenPath = dev, ino, resolved
+	if err := enforcer.RegisterPolicy(cgroupID, p); err != nil {
+		return 0, 0, err
+	}
+	return dev, ino, nil
 }
 
 func runEnforcer() error {
