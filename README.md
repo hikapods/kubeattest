@@ -34,7 +34,8 @@ exec("/app/server")                      open(".../serviceaccount/token")
    writes a policy for that container's cgroup: one approved binary and one token
    file, both identified by `(dev, inode)`.
 3. On every `exec` in that cgroup, the exec hook records whether the new program is
-   the approved binary.
+   the approved binary. The flag lives in task-local storage on the process, so all
+   of its threads share it and it disappears when the process exits.
 4. On every `open` of the token, the open hook allows the approved process and denies
    everything else.
 
@@ -58,26 +59,37 @@ the outcome:
 | Symlink to the token | Blocked |
 | Hardlink to the token | Blocked |
 | Token opened via `/proc/<pid>/root/...` | Blocked |
+| Forked process lands on a dead approved process's PID | Blocked |
 | Token read after kubelet-style rotation | **Not blocked** (known gap) |
 | Process in a cgroup with no policy | **Not blocked** (known gap, fail-open) |
 | Approved binary reads the token (control) | Allowed |
+| Approved binary reads the token from a second thread (control) | Allowed |
 
-5 attacks blocked, 2 known gaps. Full table, mechanisms and caveats:
+6 attacks blocked, 2 known gaps. Full table, mechanisms and caveats:
 [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md#what-is-blocked).
 
 ### Overhead
 
-`open()` latency on the token, enforcer off vs on, p50 over 20 repetitions of 20,000
-opens (`make bench`). Two runs, shown as run 1 / run 2:
+`open()` latency on the token (`make bench`, p50 over 20,000 opens × 20–30
+repetitions per run). With the enforcer on, an allowed open took 1.7–1.9 µs in
+every run. How much of that the enforcer *adds* depends on the day, because the
+enforcer-off baseline moved:
 
-| | Enforcer off | Enforcer on | Added |
+| Same build, two days | Enforcer off | Enforcer on | Added per allowed open |
 |---|---:|---:|---:|
-| Allowed open (approved binary) | 1338 / 1334 ns | 1798 / 1793 ns | +460 / +459 ns (+34%) |
-| Denied open (rogue binary) | 1337 / 1334 ns | 1504 / 1461 ns | +167 / +127 ns |
+| 2026-12-20 (2 runs) | 1338 / 1334 ns | 1798 / 1793 ns | +460 / +459 ns |
+| 2026-12-21 (3 runs) | 792 / 792 / 798 ns | 1751 / 1792 / 1834 ns | +959 / +1000 / +1036 ns |
 
-The previous path-matching version added +570 / +546 ns per allowed open in the same
-session. p50 is reported because the mean was not reproducible between runs on the
-VM. These numbers come from a laptop VM, not a tuned server. Raw output:
+The cause of the shift is unknown. No other BPF LSM programs were attached, and the
+host was on AC power. So design changes are compared only within one session,
+alternating old and new builds:
+
+- **Path → inode matching:** allowed opens 17–124 ns faster, denied opens
+  34–41 ns slower (3 rounds).
+- **Hash map → task-local storage for approval:** no measurable difference
+  (3 rounds).
+
+These numbers come from a laptop VM, not a tuned server. All raw output and method:
 [`docs/benchmark-results.md`](docs/benchmark-results.md).
 
 ## Demo
@@ -90,9 +102,9 @@ permitted` line comes from the full pod log, because the demo script filters it 
 ```
 $ make demo
 === registering policy (well inside entrypoint.sh's 15s wait) ===
-registered policy: cgroup 217091 may open ".../serviceaccount/..2026_12_21_02_58_19.1673262224/token"
+registered policy: cgroup 223580 may open ".../serviceaccount/..2026_12_21_19_18_55.1760306059/token"
   (resolved from ".../serviceaccount/token"; token dev=44 ino=4)
-  only via /proc/387601/root/approved-reader (dev=56 ino=1109452 sha256=9140dc90...)
+  only via /proc/407952/root/approved-reader (dev=56 ino=1109452 sha256=9140dc90...)
 === pod logs ===
 === approved-reader (expect success) ===
 <JWT redacted>approved-reader exit: 0
@@ -104,8 +116,8 @@ rogue-reader exit: 1
 Audit events from `kubeattest run` for the same pod:
 
 ```
-{"cgroup_id":217091,"decision":"allow","hook":"file_open","path":".../..2026_12_21_02_58_19.1673262224/token","pid_tgid":1665154526079603}
-{"cgroup_id":217091,"decision":"deny","hook":"file_open","path":".../..2026_12_21_02_58_19.1673262224/token","pid_tgid":1665176000916088}
+{"cgroup_id":223580,"decision":"allow","hook":"file_open","path":".../..2026_12_21_19_18_55.1760306059/token","pid_tgid":1752535635737068}
+{"cgroup_id":223580,"decision":"deny","hook":"file_open","path":".../..2026_12_21_19_18_55.1760306059/token","pid_tgid":1752557110573553}
 ```
 
 ## Limitations
@@ -170,6 +182,13 @@ registered the manifest path, matched nothing, and silently allowed every open.
 **Path matching missed hardlinks.** Comparing the opened path against a registered
 string let a hardlink read the token. Matching by `(dev, inode)` blocked it and also
 removed a path lookup from every open in a registered pod.
+
+**Approval keyed by PID could be inherited.** Approval used to sit in a hash map
+keyed by PID/TID, and entries were never removed. A process created by `fork()`
+without exec that landed on a dead approved process's PID read the token in 5 of 5
+test runs. Only the thread that called exec was approved, so other threads of the
+approved binary were wrongly denied. Task-local storage fixes both: it is freed with
+the process, and it is read from the thread-group leader.
 
 **Kernel and userspace encode device numbers differently.** `stat()` reported device
 64769 for the same disk the kernel calls 265289729. Comparing them raw failed every
