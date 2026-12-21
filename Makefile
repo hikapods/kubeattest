@@ -4,7 +4,7 @@
 # run inside the Lima dev VM; `build` and `test` work on any machine, including the
 # macOS host these targets are usually invoked from.
 
-.PHONY: generate build test test-integration vmlinux-header demo
+.PHONY: generate build test test-integration vmlinux-header demo bench
 
 generate:
 	go generate ./...
@@ -25,3 +25,10 @@ vmlinux-header:
 
 demo:
 	./demo/run-demo.sh
+
+# open() latency on the protected token path, enforcer off vs on. Root + BPF
+# LSM required: run inside the Lima VM. Writes docs/benchmark-results.md.
+BENCH_REPS ?= 20
+bench:
+	go vet -tags integration ./test/benchmark/
+	sudo env "PATH=$$PATH" go run -tags integration ./test/benchmark -reps $(BENCH_REPS) -out docs/benchmark-results.md
