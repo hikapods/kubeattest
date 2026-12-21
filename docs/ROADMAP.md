@@ -21,18 +21,15 @@ pointers, not specced -- each is its own design exercise when it's actually star
     workload's first exec, or the exec hook's identity tagging never happens for that
     process (v1's demo papers over this with a scripted delay, see
     `demo/entrypoint.sh`);
-  - token rotation: `kubeattest register` resolves the service-account token through
-    kubelet's "atomic writer" symlink farm
-    (`token -> ..data/token -> ..<timestamp>/token`) once, at register time (see
-    [`pkg/identity/resolve.go`](../pkg/identity/resolve.go)), and records that file's
-    `(dev, inode)`. If kubelet later rotates the token, it writes a *new* file in a
-    new timestamped directory, and the registered inode silently stops matching
-    anything. This is a KNOWN GAP in `test/integration/attack_test.go`. Re-running
-    `register` is the only v1 fix. An automated watcher can re-resolve and re-register
-    on rotation (fsnotify on the volume's `..data` symlink would catch this directly)
-    instead of relying on a human to notice and re-run it. Because the old token file
-    is deleted on rotation, the watcher should also remove the stale entry promptly.
-    See the inode-reuse note in [`THREAT_MODEL.md`](THREAT_MODEL.md).
+  - token rotation: partly done. `kubeattest register --watch` (see
+    [`pkg/rotation`](../pkg/rotation)) re-registers the new token when kubelet swaps
+    `..data`, which was confirmed against a real kubelet rotation
+    ([`rotation-demo.md`](rotation-demo.md)). An informer-driven version would start
+    the watcher automatically for every pod instead of by hand. Separately, the
+    window between kubelet writing the new token and swapping `..data` could be
+    narrowed (not closed) by registering the new token as soon as its timestamped
+    directory appears, instead of waiting for the rename. See
+    [`THREAT_MODEL.md`](THREAT_MODEL.md#token-rotation).
 
 - **Content-digest drift detection.** v1's binary identity check is a static
   `dev`/`inode` comparison, decided once at `register` time (eBPF cannot hash file

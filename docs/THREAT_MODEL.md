@@ -57,7 +57,9 @@ DENY starts letting the read through, the test fails until this table is updated
 not blocks.
 
 Three rows changed because of fixes, each shown failing on the old code before
-the fix:
+the fix. Token rotation has three rows: without `--watch` it is still a gap, with
+`--watch` it is blocked, and a short window during each rotation remains (see
+[Token rotation](#token-rotation) below).
 
 - **Hardlink to the token** read the token while `check_file_open` compared
   `bpf_d_path()` against a registered path string. It became DENY when the token
@@ -82,10 +84,12 @@ exit 0
 | hardlink to the token | DENY | open() denied with EPERM | yes |
 | token opened via /proc/<pid>/root | DENY | open() denied with EPERM | yes |
 | forked process takes over a dead approved process PID | DENY | open() denied with EPERM | yes |
-| token read after kubelet-style rotation | KNOWN GAP | token contents read | yes |
+| token read after kubelet-style rotation, register without --watch | KNOWN GAP | token contents read | yes |
+| token read after kubelet-style rotation, register --watch | DENY | open() denied with EPERM | yes |
+| new token read during rotation, before ..data is swapped | KNOWN GAP | token contents read | yes |
 | rogue binary in an unregistered cgroup (fail-open) | KNOWN GAP | token contents read | yes |
 
-Totals (cases whose observed result matched): DENY=6, ALLOW=2, KNOWN GAP=2, of 10 cases.
+Totals (cases whose observed result matched): DENY=7, ALLOW=2, KNOWN GAP=3, of 12 cases.
 
 Mechanism per case:
 
@@ -97,7 +101,9 @@ Mechanism per case:
 - **hardlink to the token** -- a hardlink is a second name for the same inode; file_open matches the token by (dev, inode), so the alias is denied (was a KNOWN GAP under path matching)
 - **token opened via /proc/<pid>/root** -- the magic link resolves to the same file, so the same inode is matched
 - **forked process takes over a dead approved process PID** -- approval lives in task-local storage, which is freed when the approved process exits; a new process on the same PID starts with none
-- **token read after kubelet-style rotation** -- rotation writes the new token as a new file (new inode); the policy still names the old one, so nothing matches
+- **token read after kubelet-style rotation, register without --watch** -- rotation writes the new token as a new file (new inode); a one-shot registration still names the old one, so nothing matches
+- **token read after kubelet-style rotation, register --watch** -- the watcher sees ..data renamed and re-registers the new token's inode before the attacker's open
+- **new token read during rotation, before ..data is swapped** -- kubelet writes the new token before renaming ..data, and the watcher only reacts to the rename; until then the new file is unprotected
 - **rogue binary in an unregistered cgroup (fail-open)** -- policy_map has no entry for the caller's cgroup, so both hooks return 0 (v1 fail-open default)
 
 ### How the test conditions differ from a real pod
@@ -108,12 +114,42 @@ Mechanism per case:
 - **`/proc/<pid>/root`:** tested only from within the same mount namespace. A process
   in a different cgroup reaching in through `/proc/<pid>/root` (for example, from the
   node) is the unregistered-cgroup case, which fails open.
-- **Rotation:** simulated with the same `..data` rename sequence kubelet's atomic writer
-  uses, not with a real kubelet rotation.
+- **Rotation:** the test cases simulate kubelet's `..data` rename sequence. The
+  with-watch and without-watch outcomes were also confirmed against a real kubelet
+  rotation in k3s ([`rotation-demo.md`](rotation-demo.md)). The during-rotation
+  window was not; see below.
 - **PID reuse:** the forked process is steered onto the dead PID by writing
   `/proc/sys/kernel/ns_last_pid` as root. An attacker in a pod can't do that, but they
   can keep forking until PIDs wrap around to the same number. The test shows what
   happens once the PID matches, not how long wraparound takes.
+
+### Token rotation
+
+`kubeattest register --watch` keeps running after registering, watches the
+token's directory with inotify, and re-registers the new token's inode when kubelet
+renames `..data` onto a new timestamped directory. In the real rotation it reported
+re-registering in 373 µs, measured from receiving the event to updating the map. In
+the integration test, the policy was updated 75-92 µs after the rotation started
+(5 runs).
+
+What is still open:
+
+- **Without `--watch`, a rotation silently disables enforcement** for that pod.
+  This was observed for real: after kubelet rotated the unwatched pod's token, the
+  rogue reader read it on every check.
+- **The rotation window.** Kubelet writes the new token into its new directory
+  *before* renaming `..data`, and the watcher only acts on the rename. In between,
+  the new file isn't protected. A process that knows (or watches for) the new
+  timestamped path can read it. The test case shows this deterministically. How long
+  the window is under a real kubelet has not been measured.
+- **Only one watcher per pod, run by hand.** Like `register` itself, `--watch` is
+  started manually per pod. A watcher that dies leaves the last registered inode in
+  place until the next rotation.
+
+When the token volume goes away (the pod is deleted), the watcher removes the
+pod's policy, which avoids the stale-inode problem below for that pod. Stopping
+the watcher with SIGINT/SIGTERM leaves the policy in place, so that stopping it
+doesn't switch enforcement off for a pod that's still running.
 
 ### Inode matching: a stale policy can attach to a reused inode (observed)
 

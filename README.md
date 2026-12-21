@@ -38,6 +38,8 @@ exec("/app/server")                      open(".../serviceaccount/token")
    of its threads share it and it disappears when the process exits.
 4. On every `open` of the token, the open hook allows the approved process and denies
    everything else.
+5. With `register --watch`, kubeattest keeps the policy current when kubelet rotates
+   the token, and removes it when the pod goes away.
 
 The kernel side only makes allow/deny decisions. It never handles keys or does
 cryptography.
@@ -60,12 +62,14 @@ the outcome:
 | Hardlink to the token | Blocked |
 | Token opened via `/proc/<pid>/root/...` | Blocked |
 | Forked process lands on a dead approved process's PID | Blocked |
-| Token read after kubelet-style rotation | **Not blocked** (known gap) |
+| Token read after rotation, `register --watch` | Blocked |
+| Token read after rotation, `register` without `--watch` | **Not blocked** (known gap) |
+| New token read during rotation, before `..data` is swapped | **Not blocked** (known gap) |
 | Process in a cgroup with no policy | **Not blocked** (known gap, fail-open) |
 | Approved binary reads the token (control) | Allowed |
 | Approved binary reads the token from a second thread (control) | Allowed |
 
-6 attacks blocked, 2 known gaps. Full table, mechanisms and caveats:
+7 attacks blocked, 3 known gaps. Full table, mechanisms and caveats:
 [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md#what-is-blocked).
 
 ### Overhead
@@ -120,14 +124,51 @@ Audit events from `kubeattest run` for the same pod:
 {"cgroup_id":223580,"decision":"deny","hook":"file_open","path":".../..2026_12_21_19_18_55.1760306059/token","pid_tgid":1752557110573553}
 ```
 
+### Token rotation in a real pod
+
+`make demo-rotation` runs two identical pods with 10-minute tokens: one registered
+with `--watch`, one without. Both were checked every 20 seconds until kubelet rotated
+the tokens about 9 minutes in. Excerpt (full output:
+[`docs/rotation-demo.md`](docs/rotation-demo.md)):
+
+```
+=== kubeattest-rotate-nowatch log ===
+21:00:14 ..data -> ..2026_12_21_20_51_18.1047674472
+  approved-reader exit: 0
+open /var/run/secrets/kubernetes.io/serviceaccount/token: operation not permitted
+  rogue-reader exit: 1
+21:00:34 ..data -> ..2026_12_21_21_00_18.1978782072      <- kubelet rotated
+  approved-reader exit: 0
+  rogue-reader exit: 0                                    <- rogue read the token
+
+=== kubeattest-rotate-watch log ===
+21:00:14 ..data -> ..2026_12_21_20_51_18.2989351681
+  approved-reader exit: 0
+open /var/run/secrets/kubernetes.io/serviceaccount/token: operation not permitted
+  rogue-reader exit: 1
+21:00:34 ..data -> ..2026_12_21_21_00_25.1518771349      <- kubelet rotated
+  approved-reader exit: 0
+open /var/run/secrets/kubernetes.io/serviceaccount/token: operation not permitted
+  rogue-reader exit: 1                                    <- still denied
+
+=== register --watch output ===
+token rotated: re-registered cgroup 225704 for ".../..2026_12_21_21_00_25.1518771349/token" (token dev=53 ino=7) in 372.966µs
+token volume gone: removed policy for cgroup 225704
+```
+
+The `<-` annotations are added and one path is shortened with `...`. The 373 µs is
+the watcher's own work after it receives the event.
+
 ## Limitations
 
 - **Root on the node is out of scope.** Root can move processes between cgroups or
   unload the BPF programs. SPIRE draws the same line
   ([spiffe/spire#7322](https://github.com/spiffe/spire/issues/7322)).
 - **Fail-open.** A cgroup with no registered policy is not enforced at all.
-- **Token rotation.** When kubelet rotates the token it writes a new file, and the
-  policy stops matching until `register` is run again.
+- **Token rotation.** Without `--watch`, the policy stops matching after kubelet
+  rotates the token. With `--watch`, there is still a short window in each rotation:
+  kubelet writes the new token before it swaps `..data`, and only the swap triggers
+  re-registration.
 - **Identity is the binary, not the caller.** A process that can run the approved
   binary with its own arguments gets that binary's access.
 - **Manual registration.** `register` must run after the container starts and before
@@ -149,6 +190,7 @@ root. On macOS, use the Lima VM described in
 make test              # unit tests, any OS, no root
 make test-integration  # loads the real hooks; root, inside the VM
 make demo              # end-to-end on k3s; start `sudo bin/kubeattest run` first
+make demo-rotation     # real kubelet token rotation, ~10 minutes
 make bench             # open() latency, enforcer off vs on
 make generate          # rebuild BPF objects from bpf/*.bpf.c (needs clang)
 ```
@@ -164,10 +206,11 @@ cmd/kubeattest/      CLI: preflight, register, run
 pkg/enforcer/        load/attach programs, write policy, decode audit events
 pkg/identity/        cgroup IDs, dev/inode encoding, path resolution inside a container
 pkg/preflight/       checks that the host can attach BPF LSM programs
+pkg/rotation/        watches for kubelet token rotation (register --watch)
 test/integration/    root-only tests against the real kernel, incl. the attack suite
 test/benchmark/      open() latency benchmark
 test/fixtures/       small reader and benchmark binaries used by tests and the demo
-demo/                pod manifest, image, and demo script
+demo/                pod manifests, image, and demo scripts
 docs/                threat model, roadmap, dev setup, benchmark output
 ```
 
