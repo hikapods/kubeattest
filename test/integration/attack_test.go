@@ -5,6 +5,7 @@ package integration
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -15,9 +16,11 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/hikapods/kubeattest/pkg/enforcer"
 	"github.com/hikapods/kubeattest/pkg/identity"
+	"github.com/hikapods/kubeattest/pkg/rotation"
 )
 
 // expectation is what a case claims kubeattest v1 does about an attack.
@@ -191,9 +194,9 @@ func TestAttackCases(t *testing.T) {
 			run:      runPIDReuseAttack,
 		},
 		{
-			name:     "token read after kubelet-style rotation",
+			name:     "token read after kubelet-style rotation, register without --watch",
 			expected: expectKnownGap,
-			why:      "rotation writes the new token as a new file (new inode); the policy still names the old one, so nothing matches",
+			why:      "rotation writes the new token as a new file (new inode); a one-shot registration still names the old one, so nothing matches",
 			setup: func(t *testing.T, env attackEnv) attack {
 				saDir, stablePath := writeAtomicWriterToken(t, "..2026_01_01_00_00_00.000000001", "token-before-rotation\n")
 
@@ -213,8 +216,47 @@ func TestAttackCases(t *testing.T) {
 					t.Fatalf("precondition: rogue read before rotation = %q, want %q", got, observedDenied)
 				}
 
-				rotateAtomicWriterToken(t, saDir, "..2026_01_01_01_00_00.000000002", "token-after-rotation\n")
+				rotateAtomicWriterToken(t, saDir, "..2026_01_01_01_00_00.000000002", "token-after-rotation\n", nil)
 				return attack{binary: env.rogue, path: stablePath, wantContent: "token-after-rotation\n"}
+			},
+		},
+		{
+			name:     "token read after kubelet-style rotation, register --watch",
+			expected: expectDeny,
+			why:      "the watcher sees ..data renamed and re-registers the new token's inode before the attacker's open",
+			setup: func(t *testing.T, env attackEnv) attack {
+				saDir, stablePath := writeWatchedToken(t, env, "token-before-rotation\n")
+				reregistered := startRotationWatcher(t, env, stablePath)
+
+				rotated := time.Now()
+				rotateAtomicWriterToken(t, saDir, "..2026_01_01_01_00_00.000000002", "token-after-rotation\n", nil)
+				waitForReregister(t, reregistered, rotated)
+
+				// The approved binary must still work after rotation, or
+				// "denied" could just mean the watcher broke the policy.
+				if got := runAttack(t, attack{binary: env.approved, path: stablePath, wantContent: "token-after-rotation\n"}); got != observedRead {
+					t.Fatalf("approved binary after rotation = %q, want %q", got, observedRead)
+				}
+				return attack{binary: env.rogue, path: stablePath, wantContent: "token-after-rotation\n"}
+			},
+		},
+		{
+			name:     "new token read during rotation, before ..data is swapped",
+			expected: expectKnownGap,
+			why:      "kubelet writes the new token before renaming ..data, and the watcher only reacts to the rename; until then the new file is unprotected",
+			run: func(t *testing.T, env attackEnv) observed {
+				saDir, stablePath := writeWatchedToken(t, env, "token-before-rotation\n")
+				reregistered := startRotationWatcher(t, env, stablePath)
+
+				var got observed
+				rotated := time.Now()
+				rotateAtomicWriterToken(t, saDir, "..2026_01_01_01_00_00.000000002", "token-after-rotation\n", func(newTokenPath string) {
+					// The attacker opens the new file by its timestamped
+					// path, which it can learn by watching the directory.
+					got = runAttack(t, attack{binary: env.rogue, path: newTokenPath, wantContent: "token-after-rotation\n"})
+				})
+				waitForReregister(t, reregistered, rotated)
+				return got
 			},
 		},
 		{
@@ -373,7 +415,11 @@ func writeAtomicWriterToken(t *testing.T, tsDir, content string) (saDir, stableP
 // rotateAtomicWriterToken reproduces kubelet's rotation sequence: write the
 // new payload into a fresh timestamped directory, atomically rename a new
 // ..data symlink over the old one, then remove the old directory.
-func rotateAtomicWriterToken(t *testing.T, saDir, newTSDir, content string) {
+//
+// beforeSwap, if non-nil, runs after the new token is written but before
+// ..data is renamed: the window in which kubelet has published a new token
+// file that nothing points at yet.
+func rotateAtomicWriterToken(t *testing.T, saDir, newTSDir, content string, beforeSwap func(newTokenPath string)) {
 	t.Helper()
 	old, err := os.Readlink(filepath.Join(saDir, "..data"))
 	if err != nil {
@@ -384,6 +430,9 @@ func rotateAtomicWriterToken(t *testing.T, saDir, newTSDir, content string) {
 	}
 	if err := os.WriteFile(filepath.Join(saDir, newTSDir, "token"), []byte(content), 0o644); err != nil {
 		t.Fatalf("write rotated token: %v", err)
+	}
+	if beforeSwap != nil {
+		beforeSwap(filepath.Join(saDir, newTSDir, "token"))
 	}
 	if err := os.Symlink(newTSDir, filepath.Join(saDir, "..data_tmp")); err != nil {
 		t.Fatalf("symlink ..data_tmp: %v", err)
@@ -502,4 +551,75 @@ func runPIDReuseAttack(t *testing.T, env attackEnv) observed {
 	}
 	t.Fatalf("could not get a forked process onto a dead approved process's PID in %d attempts", attempts)
 	return ""
+}
+
+// writeWatchedToken lays out an atomic-writer token, registers its resolved
+// path for the approved binary, and checks the rogue binary is denied before
+// any rotation happens.
+func writeWatchedToken(t *testing.T, env attackEnv, content string) (saDir, stablePath string) {
+	t.Helper()
+	saDir, stablePath = writeAtomicWriterToken(t, "..2026_01_01_00_00_00.000000001", content)
+	resolved, err := identity.ResolveContainerPath(os.Getpid(), stablePath)
+	if err != nil {
+		t.Fatalf("ResolveContainerPath: %v", err)
+	}
+	registerFixturePolicy(t, env.cgroupID, env.approved, resolved)
+	if got := runAttack(t, attack{binary: env.rogue, path: stablePath, wantContent: content}); got != observedDenied {
+		t.Fatalf("precondition: rogue read before rotation = %q, want %q", got, observedDenied)
+	}
+	return saDir, stablePath
+}
+
+// startRotationWatcher runs the same watcher `kubeattest register --watch`
+// uses, re-registering exactly as its callback does (stat the new resolved
+// token, rewrite this cgroup's policy with the approved binary). Each
+// re-registration's duration is sent on the returned channel.
+func startRotationWatcher(t *testing.T, env attackEnv, stablePath string) <-chan time.Duration {
+	t.Helper()
+	w, err := rotation.NewWatcher(os.Getpid(), stablePath)
+	if err != nil {
+		t.Fatalf("NewWatcher: %v", err)
+	}
+	binDev, binIno, err := identity.StatDevIno(env.approved)
+	if err != nil {
+		t.Fatalf("stat approved binary: %v", err)
+	}
+
+	reregistered := make(chan time.Duration, 4)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- w.Run(ctx, func(resolved string) error {
+			start := time.Now()
+			tokDev, tokIno, err := identity.StatDevIno(resolved)
+			if err != nil {
+				return err
+			}
+			if err := enforcer.RegisterPolicy(env.cgroupID, enforcer.Policy{
+				BinaryDev: binDev, BinaryIno: binIno,
+				TokenDev: tokDev, TokenIno: tokIno, TokenPath: resolved,
+			}); err != nil {
+				return err
+			}
+			reregistered <- time.Since(start)
+			return nil
+		})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("watcher: %v", err)
+		}
+	})
+	return reregistered
+}
+
+func waitForReregister(t *testing.T, reregistered <-chan time.Duration, rotated time.Time) {
+	t.Helper()
+	select {
+	case d := <-reregistered:
+		t.Logf("re-registered %s after the rotation started (callback itself took %s)", time.Since(rotated), d)
+	case <-time.After(5 * time.Second):
+		t.Fatal("watcher did not re-register within 5s of rotation")
+	}
 }
