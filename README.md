@@ -1,5 +1,7 @@
 # kubeattest
 
+[![CI](https://github.com/hikapods/kubeattest/actions/workflows/ci.yml/badge.svg)](https://github.com/hikapods/kubeattest/actions/workflows/ci.yml)
+
 Restricts which binary inside a Kubernetes pod can read the pod's service-account
 token. Enforced in the kernel with BPF LSM hooks, written in Go and C.
 

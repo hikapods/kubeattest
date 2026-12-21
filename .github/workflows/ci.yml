@@ -27,5 +27,11 @@ jobs:
       - name: go build
         run: go build ./...
 
+      # The integration suite and benchmark (build tag `integration`) need root and
+      # BPF LSM, so they can't run here -- but they can still be compiled and vetted,
+      # so an API change that breaks them fails CI instead of the next VM run.
+      - name: go vet (integration-tagged code, compile only)
+        run: go vet -tags integration ./...
+
       - name: go test (host-safe)
         run: go test ./...
